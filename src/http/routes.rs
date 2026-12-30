@@ -1,15 +1,19 @@
 use super::{
-    action::observation::{get_subscription, set_subscription},
+    action::observation::{get_signal, get_subscription, list_signals, set_subscription},
     auth::{CredentialRegistry, RequestContext, authenticate},
     error::ApiError,
-    state::ApiState,
+    state::{ApiState, HistoryState},
 };
 use crate::observation::{
     command::set_subscription::{Repository, handler::Handler},
     query::get_subscription::fetcher::Fetcher,
 };
 use axum::{
-    Extension, Router, extract::DefaultBodyLimit, http::StatusCode, middleware, routing::put,
+    Extension, Router,
+    extract::DefaultBodyLimit,
+    http::StatusCode,
+    middleware,
+    routing::{get, put},
 };
 use std::sync::Arc;
 
@@ -45,5 +49,17 @@ pub(crate) fn router<R: Repository + 'static>(
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(Arc::new(ApiState { set, get }))
         .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(middleware::from_fn_with_state(credentials, authenticate))
+}
+
+pub(crate) fn history_router<R: crate::observation::query::get_signal::Repository + 'static>(
+    state: HistoryState<R>,
+    credentials: CredentialRegistry,
+) -> Router {
+    Router::new()
+        .route("/api/v1/observations", get(list_signals::handle::<R>))
+        .route("/api/v1/observations/{id}", get(get_signal::handle::<R>))
+        .method_not_allowed_fallback(method_not_allowed)
+        .with_state(Arc::new(state))
         .layer(middleware::from_fn_with_state(credentials, authenticate))
 }

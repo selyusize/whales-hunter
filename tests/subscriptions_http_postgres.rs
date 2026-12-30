@@ -1,6 +1,8 @@
+use deadpool_postgres::{Manager, Pool, Runtime};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::{
     net::TcpListener,
     path::Path,
@@ -8,9 +10,15 @@ use std::{
     str::FromStr,
     time::Duration,
 };
-use tokio_postgres::Config;
+use time::OffsetDateTime;
+use tokio_postgres::{Config, NoTls};
+use whales::delivery::{
+    Audience, Channel, DataQuality, Explanation, HistoricalSource, Market, Mode, Payload,
+    PostgresRepository, Repository, Signal,
+};
 
 const ALICE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const SHADOW: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 const BOB: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 struct Server(Child);
@@ -76,13 +84,19 @@ async fn real_http_process_restart_preserves_authorized_declaration()
     assert!(config.get_hostaddrs().is_empty());
     assert_eq!(config.get_ports().len(), 1);
     assert_eq!(config.get_user(), Some("whales_app"));
+    let pool = Pool::builder(Manager::new(config.clone(), NoTls))
+        .max_size(4)
+        .runtime(Runtime::Tokio1)
+        .build()?;
+    let history = PostgresRepository::new(pool);
     let dir = tempfile::tempdir()?;
     let credentials = dir.path().join("credentials.json");
     std::fs::write(
         &credentials,
         serde_json::to_vec(&json!([
             {"owner":"alice","shadow":false,"sha256":hex::encode(Sha256::digest(ALICE))},
-            {"owner":"bob","shadow":false,"sha256":hex::encode(Sha256::digest(BOB))}
+            {"owner":"bob","shadow":false,"sha256":hex::encode(Sha256::digest(BOB))},
+            {"owner":"alice","shadow":true,"sha256":hex::encode(Sha256::digest(SHADOW))}
         ]))?,
     )?;
     let bind = TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
@@ -111,6 +125,190 @@ async fn real_http_process_restart_preserves_authorized_declaration()
         .send()
         .await?;
     assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let base = format!("http://{bind}/api/v1/observations");
+    let empty = client
+        .get(format!("{base}?symbol=BTCUSDT"))
+        .bearer_auth(ALICE)
+        .send()
+        .await?;
+    assert_eq!(empty.status(), StatusCode::OK);
+    let empty: Value = serde_json::from_slice(&empty.bytes().await?)?;
+    assert_eq!(empty, json!({"items":[],"next_cursor":null}));
+    let second_declaration = client
+        .put(format!(
+            "http://{bind}/api/v1/subscriptions/http-restart-second"
+        ))
+        .bearer_auth(ALICE)
+        .header("content-type", "application/json")
+        .body(declaration(0, true).to_string())
+        .send()
+        .await?;
+    assert_eq!(second_declaration.status(), StatusCode::OK);
+    let first_signal = historical_signal("http-restart", 10, true, Audience::Operational)?;
+    let duplicate = historical_signal("http-restart-second", 10, true, Audience::Operational)?;
+    let next = historical_signal("http-restart", 20, true, Audience::Operational)?;
+    let pending = historical_signal("http-restart", 30, true, Audience::Operational)?;
+    let legacy = historical_signal("http-restart", 40, false, Audience::Operational)?;
+    let shadow = historical_signal("http-restart", 50, true, Audience::Shadow)?;
+    for signal in [&first_signal, &duplicate, &next, &pending, &legacy, &shadow] {
+        history.save_with_outbox(signal).await?;
+        if signal.id() != pending.id() {
+            history.prepare(signal.id(), at(100)).await?;
+        }
+    }
+    let page_url = format!("{base}?symbol=BTCUSDT&limit=1");
+    let page = client.get(&page_url).bearer_auth(ALICE).send().await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page: Value = serde_json::from_slice(&page.bytes().await?)?;
+    assert_eq!(page["items"][0]["observation_id"], next.observation_id());
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let page = client
+        .get(format!("{page_url}&cursor={cursor}"))
+        .bearer_auth(ALICE)
+        .send()
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page: Value = serde_json::from_slice(&page.bytes().await?)?;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        page["items"][0]["observation_id"],
+        first_signal.observation_id()
+    );
+    assert_eq!(page["next_cursor"], Value::Null);
+    let page = client
+        .get(format!("{page_url}&cursor={cursor}"))
+        .bearer_auth(BOB)
+        .send()
+        .await?;
+    assert_eq!(page.status(), StatusCode::BAD_REQUEST);
+    let page = client
+        .get(format!("{base}?symbol=BTCUSDT"))
+        .bearer_auth(BOB)
+        .send()
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page: Value = serde_json::from_slice(&page.bytes().await?)?;
+    assert_eq!(page["items"], json!([]));
+    let restricted_cursor = client
+        .get(format!("{page_url}&cursor={cursor}"))
+        .bearer_auth(SHADOW)
+        .send()
+        .await?;
+    assert_eq!(restricted_cursor.status(), StatusCode::BAD_REQUEST);
+    let shadow_page = client
+        .get(format!("{base}?symbol=BTCUSDT"))
+        .bearer_auth(SHADOW)
+        .send()
+        .await?;
+    assert_eq!(shadow_page.status(), StatusCode::OK);
+    let shadow_page: Value = serde_json::from_slice(&shadow_page.bytes().await?)?;
+    assert_eq!(shadow_page["items"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        shadow_page["items"][0]["observation_id"],
+        shadow.observation_id()
+    );
+    let shadow_detail = client
+        .get(format!("{base}/{}", shadow.observation_id()))
+        .bearer_auth(SHADOW)
+        .send()
+        .await?;
+    assert_eq!(shadow_detail.status(), StatusCode::OK);
+    let unauthorized = client.get(format!("{base}?symbol=BTCUSDT")).send().await?;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauthorized.headers().get("www-authenticate").unwrap(),
+        "Bearer"
+    );
+    let wrong_symbol = client
+        .get(format!("{base}?symbol=ETHUSDT"))
+        .bearer_auth(ALICE)
+        .send()
+        .await?;
+    assert_eq!(wrong_symbol.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&wrong_symbol.bytes().await?)?["items"],
+        json!([])
+    );
+    let detail_url = format!("{base}/{}", next.observation_id());
+    let detail = client.get(&detail_url).bearer_auth(ALICE).send().await?;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail: Value = serde_json::from_slice(&detail.bytes().await?)?;
+    assert_eq!(detail["declaration"]["revision"], 1);
+    assert_eq!(detail["calculation_parameters"]["window_ms"], "1000");
+    assert_eq!(detail["evidence_refs"], json!(["segment/1-2"]));
+    assert_eq!(
+        detail["observation"]["event"],
+        serde_json::to_value(next.event_at(at(100))?)?
+    );
+    for id in [
+        pending.observation_id(),
+        legacy.observation_id(),
+        shadow.observation_id(),
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{base}/{id}"))
+                .bearer_auth(ALICE)
+                .send()
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        client
+            .get(&detail_url)
+            .bearer_auth(BOB)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for query in [
+        "symbol=BTCUSDT&limit=0",
+        "symbol=BTCUSDT&limit=101",
+        "symbol=BTCUSDT&extra=1",
+        "symbol=BTCUSDT&cursor=bogus",
+        "symbol=BTCUSDT&symbol=ETHUSDT",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{base}?{query}"))
+                .bearer_auth(ALICE)
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let tied = historical_signal_at(
+        "http-restart",
+        at(20) + time::Duration::nanoseconds(101),
+        true,
+        Audience::Operational,
+    )?;
+    history.save_with_outbox(&tied).await?;
+    history
+        .prepare(tied.id(), at(100) + time::Duration::nanoseconds(123))
+        .await?;
+    let mut expected = vec![next.observation_id(), tied.observation_id()];
+    expected.sort_unstable_by(|a, b| b.cmp(a));
+    expected.push(first_signal.observation_id());
+    let mut page_path = page_url.clone();
+    for (index, id) in expected.iter().enumerate() {
+        let response = client.get(&page_path).bearer_auth(ALICE).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page: Value = serde_json::from_slice(&response.bytes().await?)?;
+        assert_eq!(page["items"][0]["observation_id"], *id);
+        if index + 1 < expected.len() {
+            page_path = format!(
+                "{page_url}&cursor={}",
+                page["next_cursor"].as_str().unwrap()
+            );
+        } else {
+            assert_eq!(page["next_cursor"], Value::Null);
+        }
+    }
     drop(server);
     let _server = start(&bind, &credentials, &dsn, &client, &url).await?;
     let read = client.get(&url).bearer_auth(ALICE).send().await?;
@@ -143,5 +341,65 @@ async fn real_http_process_restart_preserves_authorized_declaration()
     assert_eq!(updated["desired_revision"], 2);
     assert_eq!(updated["spec"]["enabled"], false);
     assert_eq!(updated["applied_revision"], Value::Null);
+    let historical = client.get(&detail_url).bearer_auth(ALICE).send().await?;
+    assert_eq!(historical.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&historical.bytes().await?)?,
+        detail
+    );
     Ok(())
+}
+
+fn at(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_800_000_000 + seconds).unwrap()
+}
+
+fn historical_signal(
+    subscription: &str,
+    seconds: i64,
+    context: bool,
+    audience: Audience,
+) -> Result<Signal, Box<dyn std::error::Error>> {
+    historical_signal_at(subscription, at(seconds), context, audience)
+}
+
+fn historical_signal_at(
+    subscription: &str,
+    occurred: OffsetDateTime,
+    context: bool,
+    audience: Audience,
+) -> Result<Signal, Box<dyn std::error::Error>> {
+    let received = occurred + time::Duration::seconds(1);
+    let payload: Payload = serde_json::from_value(
+        json!({"type":"observation.flow_burst.v1","data":{
+            "subscription_id":subscription,"applied_revision":1,"profile":"flow-1s-v1",
+            "baseline_id":"baseline-1","episode_id":"episode-1","venue":"bybit","market":"linear","symbol":"BTCUSDT",
+            "window_ms":1000,"taker_side":"Buy","buy_usdt":"2600000","sell_usdt":"200000","net_usdt":"2400000",
+            "threshold_usdt":"2235934.2233","trade_count":184,"quality":"complete","evidence_ref":"segment/1-2",
+            "expires_at":(occurred+time::Duration::seconds(2)).format(&time::format_description::well_known::Rfc3339)?
+        }}),
+    )?;
+    let signal = Signal::new(
+        Mode::Live,
+        audience,
+        "trace-42".into(),
+        occurred,
+        received,
+        payload,
+    )?;
+    if !context {
+        return Ok(signal);
+    }
+    Ok(signal.with_explanation(Explanation {
+        calculation_parameters: BTreeMap::from([("window_ms".into(), "1000".into())]),
+        source_states: vec![HistoricalSource {
+            venue: whales::MarketVenue::Bybit,
+            market: Market::Linear,
+            symbol: "BTCUSDT".into(),
+            channel: Channel::Trades,
+            quality: DataQuality::Complete,
+            last_successful_frame: Some(received),
+            reason: None,
+        }],
+    })?)
 }

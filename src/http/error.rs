@@ -1,4 +1,4 @@
-use crate::observation::error::SubscriptionError;
+use crate::observation::error::{HistoryError, SubscriptionError};
 use axum::{
     Json,
     http::{StatusCode, header},
@@ -44,6 +44,31 @@ impl ApiError {
         )
     }
 
+    pub fn from_history(error: HistoryError, request_id: &str) -> Self {
+        let (status, code, message) = match error {
+            HistoryError::Invalid => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Некорректный запрос",
+            ),
+            HistoryError::NotFound => (
+                StatusCode::NOT_FOUND,
+                "signal_not_found",
+                "Наблюдение не найдено",
+            ),
+            HistoryError::Corrupt(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Внутренняя ошибка",
+            ),
+            HistoryError::Unavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "dependency_unavailable",
+                "Хранилище недоступно",
+            ),
+        };
+        Self::new(status, code, message, request_id)
+    }
     pub fn from_subscription(error: SubscriptionError, request_id: &str) -> Self {
         let (status, code, message) = match error {
             SubscriptionError::Invalid(_) => (

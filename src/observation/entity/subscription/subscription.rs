@@ -32,6 +32,13 @@ impl Principal {
         Ok(Self { id, shadow })
     }
 
+    pub(crate) fn owner(&self) -> &str {
+        &self.id
+    }
+    pub(crate) fn shadow_allowed(&self) -> bool {
+        self.shadow
+    }
+
     pub fn authorize(&self, spec: &Spec) -> Result<(), SubscriptionError> {
         if !self.shadow
             && spec

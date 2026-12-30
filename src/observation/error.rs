@@ -43,3 +43,15 @@ pub enum SubscriptionError {
     #[error("Хранилище подписок недоступно: {0}")]
     Unavailable(String),
 }
+
+#[derive(Debug, thiserror::Error)]
+pub enum HistoryError {
+    #[error("Некорректный запрос истории")]
+    Invalid,
+    #[error("Наблюдение не найдено")]
+    NotFound,
+    #[error("Повреждённое историческое наблюдение: {0}")]
+    Corrupt(String),
+    #[error("Хранилище истории недоступно: {0}")]
+    Unavailable(String),
+}

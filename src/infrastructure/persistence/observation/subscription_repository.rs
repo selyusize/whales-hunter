@@ -100,6 +100,10 @@ impl PostgresSubscriptionRepository {
         Self { pool }
     }
 
+    pub(crate) fn history_pool(&self) -> Pool {
+        self.pool.clone()
+    }
+
     pub async fn connect_local(dsn: &str) -> Result<Self, SubscriptionError> {
         use deadpool_postgres::{Manager, Runtime};
         use tokio_postgres::{Config, NoTls, config::Host};
@@ -122,6 +126,8 @@ impl PostgresSubscriptionRepository {
         bounded(async {
             let client=pool.get().await.map_err(|e| SubscriptionError::Unavailable(e.to_string()))?;
             client.query("SELECT s.id,s.owner,s.desired_revision,s.applied_revision,r.spec FROM whales.subscriptions s LEFT JOIN whales.subscription_revisions r ON r.id=s.id AND r.revision=s.desired_revision WHERE false", &[])
+                .await.map_err(db_error)?;
+            client.query("SELECT o.id,o.occurred_at,o.received_at,o.body,b.event_id,b.snapshot,b.prepared_payload,b.first_attempt_at FROM whales.observations o JOIN whales.outbox b ON b.observation_id=o.id WHERE false", &[])
                 .await.map_err(db_error)?;
             Ok(())
         }).await?;

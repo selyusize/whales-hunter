@@ -690,18 +690,26 @@ pub async fn serve_api() -> Result<(), Error> {
         .map_err(|_| Error::Config("WHALES_API_CREDENTIALS_FILE".into()))?;
     let repository = infrastructure::persistence::observation::subscription_repository::PostgresSubscriptionRepository::connect_local(&settings.pg_dsn)
         .await.map_err(|_| Error::Config("WHALES_API_PG_DSN или миграции PostgreSQL".into()))?;
+    let history = Arc::new(infrastructure::persistence::observation::history_repository::PostgresHistoryRepository::new(repository.history_pool()));
+    let history_state = crate::http::state::HistoryState {
+        list: crate::observation::query::list_signals::fetcher::Fetcher::new(history.clone()),
+        overview: crate::observation::aggregate::signal_overview::Aggregate::new(
+            crate::observation::query::get_signal::fetcher::Fetcher::new(history.clone()),
+            crate::observation::query::get_evidence::fetcher::Fetcher::new(history),
+        ),
+    };
+    let routes = subscription_router(Arc::new(repository), credentials.clone()).merge(
+        crate::http::routes::history_router(history_state, credentials),
+    );
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let listener = tokio::net::TcpListener::bind(settings.bind).await?;
-    axum::serve(
-        listener,
-        subscription_router(Arc::new(repository), credentials),
-    )
-    .with_graceful_shutdown(async move {
-        tokio::select! {
-            _ = term.recv() => {},
-            _ = tokio::signal::ctrl_c() => {},
-        }
-    })
-    .await?;
+    axum::serve(listener, routes)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = term.recv() => {},
+                _ = tokio::signal::ctrl_c() => {},
+            }
+        })
+        .await?;
     Ok(())
 }

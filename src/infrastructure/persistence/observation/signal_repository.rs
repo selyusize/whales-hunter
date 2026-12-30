@@ -39,6 +39,27 @@ async fn bounded<T>(
         .map_err(|_| RepositoryError::Unavailable("таймаут PostgreSQL".into()))?
 }
 
+pub(crate) fn canonical_body(snapshot_json: &Value) -> Result<Value, RepositoryError> {
+    let mut observation = serde_json::json!({
+        "occurred_at": snapshot_json["occurred_at"],
+        "received_at": snapshot_json["received_at"],
+        "payload": snapshot_json["payload"]
+    });
+    if let Some(explanation) = snapshot_json.get("explanation") {
+        observation["explanation"] = explanation.clone();
+    }
+    let data = observation
+        .pointer_mut("/payload/data")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| RepositoryError::Corrupt("payload.data".into()))?;
+    for key in ["subscription_id", "applied_revision", "expires_at"] {
+        if data.remove(key).is_none() {
+            return Err(RepositoryError::Corrupt(key.into()));
+        }
+    }
+    Ok(observation)
+}
+
 #[async_trait]
 impl Repository for PostgresRepository {
     async fn save_with_outbox(&self, signal: &Signal) -> Result<(), RepositoryError> {
@@ -48,23 +69,7 @@ impl Repository for PostgresRepository {
         let snapshot = signal.snapshot();
         let snapshot_json =
             serde_json::to_value(&snapshot).map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
-        let mut observation = serde_json::json!({
-            "occurred_at": snapshot_json["occurred_at"],
-            "received_at": snapshot_json["received_at"],
-            "payload": snapshot_json["payload"]
-        });
-        if let Some(explanation) = snapshot_json.get("explanation") {
-            observation["explanation"] = explanation.clone();
-        }
-        let data = observation
-            .pointer_mut("/payload/data")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| RepositoryError::Corrupt("payload.data".into()))?;
-        for key in ["subscription_id", "applied_revision", "expires_at"] {
-            if data.remove(key).is_none() {
-                return Err(RepositoryError::Corrupt(key.into()));
-            }
-        }
+        let observation = canonical_body(&snapshot_json)?;
 
         bounded(async {
             let mut client = self.pool.get().await.map_err(|e| RepositoryError::Unavailable(e.to_string()))?;
