@@ -6,12 +6,12 @@ use crate::observation::{
     error::SubscriptionError,
 };
 
-pub struct Fetcher<'a, R> {
-    subscriptions: &'a R,
+pub struct Fetcher<R> {
+    subscriptions: R,
 }
 
-impl<'a, R: Repository> Fetcher<'a, R> {
-    pub fn new(subscriptions: &'a R) -> Self {
+impl<R: Repository> Fetcher<R> {
+    pub fn new(subscriptions: R) -> Self {
         Self { subscriptions }
     }
 

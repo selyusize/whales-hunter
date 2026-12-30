@@ -33,3 +33,8 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2.5.0"
 zstd = "0.14"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+subtle = "2.6"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

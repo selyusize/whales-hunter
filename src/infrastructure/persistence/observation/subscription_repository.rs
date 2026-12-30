@@ -99,6 +99,34 @@ impl PostgresSubscriptionRepository {
     pub fn new(pool: Pool) -> Self {
         Self { pool }
     }
+
+    pub async fn connect_local(dsn: &str) -> Result<Self, SubscriptionError> {
+        use deadpool_postgres::{Manager, Runtime};
+        use tokio_postgres::{Config, NoTls, config::Host};
+        let config: Config = dsn
+            .parse()
+            .map_err(|_| SubscriptionError::Invalid("database config"))?;
+        if !matches!(config.get_hosts(), [Host::Tcp(host)] if host == "127.0.0.1" || host == "::1")
+            || !config.get_hostaddrs().is_empty()
+            || config.get_ports().len() != 1
+            || config.get_user() != Some("whales_app")
+            || config.get_dbname().is_none_or(str::is_empty)
+        {
+            return Err(SubscriptionError::Invalid("local database config"));
+        }
+        let pool = Pool::builder(Manager::new(config, NoTls))
+            .max_size(8)
+            .runtime(Runtime::Tokio1)
+            .build()
+            .map_err(|e| SubscriptionError::Unavailable(e.to_string()))?;
+        bounded(async {
+            let client=pool.get().await.map_err(|e| SubscriptionError::Unavailable(e.to_string()))?;
+            client.query("SELECT s.id,s.owner,s.desired_revision,s.applied_revision,r.spec FROM whales.subscriptions s LEFT JOIN whales.subscription_revisions r ON r.id=s.id AND r.revision=s.desired_revision WHERE false", &[])
+                .await.map_err(db_error)?;
+            Ok(())
+        }).await?;
+        Ok(Self::new(pool))
+    }
 }
 
 fn db_error(error: tokio_postgres::Error) -> SubscriptionError {

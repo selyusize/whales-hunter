@@ -1,6 +1,12 @@
 #[tokio::main]
 async fn main() -> Result<(), whales::Error> {
     let operation = std::env::args().nth(1);
+    if operation.as_deref() == Some("serve-api") {
+        if std::env::args().nth(2).is_some() {
+            return Err(whales::Error::Config("serve-api".into()));
+        }
+        return whales::http_api::serve_api().await;
+    }
     if matches!(operation.as_deref(), Some("history-sync" | "history-audit")) {
         let report = if operation.as_deref() == Some("history-audit") {
             whales::audit_history().await?

@@ -2,6 +2,7 @@ mod bootstrap;
 mod cli;
 mod config;
 mod event_register;
+mod http;
 mod infrastructure;
 mod listener;
 mod observation;
@@ -146,4 +147,9 @@ pub mod subscriptions {
             subscription_demand::fetcher::Fetcher as DemandFetcher,
         },
     };
+}
+
+pub mod http_api {
+    pub use crate::bootstrap::{serve_api, subscription_router as router};
+    pub use crate::http::auth::{CredentialError, CredentialRegistry};
 }

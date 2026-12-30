@@ -670,3 +670,38 @@ pub fn compare_markets(input: crate::CompareMarketsRun) -> Result<crate::Compari
 pub fn rank_addresses(input: crate::RankRun) -> Result<crate::RankReport, Error> {
     crate::observation::command::rank_addresses::handler::Handler.handle(input)
 }
+
+pub fn subscription_router<
+    R: crate::observation::entity::subscription::repository::Repository + 'static,
+>(
+    repository: Arc<R>,
+    credentials: crate::http::auth::CredentialRegistry,
+) -> axum::Router {
+    crate::http::routes::router(
+        crate::observation::command::set_subscription::handler::Handler::new(repository.clone()),
+        crate::observation::query::get_subscription::fetcher::Fetcher::new(repository),
+        credentials,
+    )
+}
+
+pub async fn serve_api() -> Result<(), Error> {
+    let settings = config::load_api()?;
+    let credentials = crate::http::auth::CredentialRegistry::from_json(&settings.credentials)
+        .map_err(|_| Error::Config("WHALES_API_CREDENTIALS_FILE".into()))?;
+    let repository = infrastructure::persistence::observation::subscription_repository::PostgresSubscriptionRepository::connect_local(&settings.pg_dsn)
+        .await.map_err(|_| Error::Config("WHALES_API_PG_DSN или миграции PostgreSQL".into()))?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let listener = tokio::net::TcpListener::bind(settings.bind).await?;
+    axum::serve(
+        listener,
+        subscription_router(Arc::new(repository), credentials),
+    )
+    .with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+    })
+    .await?;
+    Ok(())
+}

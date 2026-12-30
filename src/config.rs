@@ -141,3 +141,37 @@ pub(crate) struct S3Settings {
 pub(crate) fn option(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
+
+pub(crate) struct ApiSettings {
+    pub bind: std::net::SocketAddr,
+    pub credentials: Vec<u8>,
+    pub pg_dsn: String,
+}
+
+pub(crate) fn load_api() -> Result<ApiSettings, Error> {
+    use std::io::Read;
+    let bind: std::net::SocketAddr = std::env::var("WHALES_API_BIND")
+        .map_err(|_| Error::Config("WHALES_API_BIND".into()))?
+        .parse()
+        .map_err(|_| Error::Config("WHALES_API_BIND".into()))?;
+    if !bind.ip().is_loopback() || bind.port() == 0 {
+        return Err(Error::Config(
+            "WHALES_API_BIND: нужен loopback и явный порт".into(),
+        ));
+    }
+    let path = std::env::var_os("WHALES_API_CREDENTIALS_FILE")
+        .ok_or_else(|| Error::Config("WHALES_API_CREDENTIALS_FILE".into()))?;
+    let mut credentials = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| Error::Config("WHALES_API_CREDENTIALS_FILE".into()))?
+        .take(65_537)
+        .read_to_end(&mut credentials)
+        .map_err(|_| Error::Config("WHALES_API_CREDENTIALS_FILE".into()))?;
+    let pg_dsn = std::env::var("WHALES_API_PG_DSN")
+        .map_err(|_| Error::Config("WHALES_API_PG_DSN".into()))?;
+    Ok(ApiSettings {
+        bind,
+        credentials,
+        pg_dsn,
+    })
+}
