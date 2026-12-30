@@ -1,5 +1,9 @@
 use crate::observation::{
-    entity::subscription::{repository::Repository, subscription::Declaration},
+    entity::subscription::{
+        application::Confirmation,
+        repository::{ConfirmRepository, Repository, SnapshotRepository},
+        subscription::Declaration,
+    },
     error::SubscriptionError,
 };
 use async_trait::async_trait;
@@ -70,6 +74,18 @@ impl Repository for MemoryRepository {
     }
 
     async fn active(&self) -> Result<Vec<Declaration>, SubscriptionError> {
+        Ok(self
+            .snapshot()
+            .await?
+            .into_iter()
+            .filter(|d| d.spec.enabled)
+            .collect())
+    }
+}
+
+#[async_trait]
+impl SnapshotRepository for MemoryRepository {
+    async fn snapshot(&self) -> Result<Vec<Declaration>, SubscriptionError> {
         let entries = self
             .declarations
             .lock()
@@ -77,7 +93,6 @@ impl Repository for MemoryRepository {
         Ok(entries
             .values()
             .filter_map(|versions| versions.last())
-            .filter(|d| d.spec.enabled)
             .cloned()
             .collect())
     }
@@ -254,14 +269,70 @@ impl Repository for PostgresSubscriptionRepository {
     }
 
     async fn active(&self) -> Result<Vec<Declaration>, SubscriptionError> {
+        Ok(self
+            .snapshot()
+            .await?
+            .into_iter()
+            .filter(|d| d.spec.enabled)
+            .collect())
+    }
+}
+
+#[async_trait]
+impl SnapshotRepository for PostgresSubscriptionRepository {
+    async fn snapshot(&self) -> Result<Vec<Declaration>, SubscriptionError> {
         bounded(async {
             let client = self.pool.get().await.map_err(|e| SubscriptionError::Unavailable(e.to_string()))?;
             let rows = client.query(
                 "SELECT s.id,s.owner,s.desired_revision,s.applied_revision,r.spec FROM whales.subscriptions s LEFT JOIN whales.subscription_revisions r ON r.id=s.id AND r.revision=s.desired_revision ORDER BY s.id",
                 &[],
             ).await.map_err(db_error)?;
-            let declarations = rows.into_iter().map(row_declaration).collect::<Result<Vec<_>,_>>()?;
-            Ok(declarations.into_iter().filter(|d| d.spec.enabled).collect())
+            rows.into_iter().map(row_declaration).collect()
         }).await
+    }
+}
+
+pub struct PostgresApplicationRepository {
+    pool: Pool,
+}
+
+impl PostgresApplicationRepository {
+    pub fn new(pool: Pool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl SnapshotRepository for PostgresApplicationRepository {
+    async fn snapshot(&self) -> Result<Vec<Declaration>, SubscriptionError> {
+        PostgresSubscriptionRepository::new(self.pool.clone())
+            .snapshot()
+            .await
+    }
+}
+
+#[async_trait]
+impl ConfirmRepository for PostgresApplicationRepository {
+    async fn confirm(&self, confirmation: Confirmation<'_>) -> Result<bool, SubscriptionError> {
+        let declaration = confirmation.declaration;
+        let revision = i64::try_from(declaration.revision)
+            .map_err(|_| SubscriptionError::Invalid("revision"))?;
+        bounded(async {
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| SubscriptionError::Unavailable(e.to_string()))?;
+            client
+                .query_one(
+                    "SELECT whales.confirm_current_subscription_revision($1,$2)",
+                    &[&declaration.id, &revision],
+                )
+                .await
+                .map_err(db_error)?
+                .try_get(0)
+                .map_err(row_error)
+        })
+        .await
     }
 }

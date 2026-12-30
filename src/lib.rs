@@ -132,19 +132,21 @@ pub mod delivery {
 
 pub mod subscriptions {
     pub use crate::infrastructure::persistence::observation::subscription_repository::{
-        MemoryRepository, PostgresSubscriptionRepository,
+        MemoryRepository, PostgresApplicationRepository, PostgresSubscriptionRepository,
     };
     pub use crate::observation::{
         command::set_subscription::{command::Command, handler::Handler as SetHandler},
         entity::subscription::{
+            application::{Application, Confirmation, Operation, Request, SupportedProfiles},
             dto::{PutRequest, SubscriptionDto},
-            repository::Repository,
-            subscription::{Declaration, Principal, Spec},
+            repository::{ConfirmRepository, Repository, SnapshotRepository},
+            subscription::{Declaration, EventType, Principal, Spec},
         },
         error::SubscriptionError as Error,
         query::{
             get_subscription::{fetcher::Fetcher as GetFetcher, query::Query as GetQuery},
             subscription_demand::fetcher::Fetcher as DemandFetcher,
+            subscription_snapshot::fetcher::Fetcher as SnapshotFetcher,
         },
     };
 }

@@ -1,4 +1,4 @@
-use super::subscription::Declaration;
+use super::{application::Confirmation, subscription::Declaration};
 use crate::observation::error::SubscriptionError;
 use async_trait::async_trait;
 
@@ -70,4 +70,14 @@ impl<R: Repository + ?Sized> Repository for std::sync::Arc<R> {
     async fn active(&self) -> Result<Vec<Declaration>, SubscriptionError> {
         (**self).active().await
     }
+}
+
+#[async_trait]
+pub trait SnapshotRepository: Send + Sync {
+    async fn snapshot(&self) -> Result<Vec<Declaration>, SubscriptionError>;
+}
+
+#[async_trait]
+pub trait ConfirmRepository: Send + Sync {
+    async fn confirm(&self, confirmation: Confirmation<'_>) -> Result<bool, SubscriptionError>;
 }
