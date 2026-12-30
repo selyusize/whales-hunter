@@ -206,6 +206,9 @@ fn grouping_scores_hidden_labels_and_exact_notional() -> Result {
             row["time"] = json!(format!("2026-12-20T00:00:00.{micros:06}Z"));
             row["trade_id"] = json!(i + 1);
             row["taker_order_id"] = json!(label);
+            if i >= 4 {
+                row["size"] = json!("0.04");
+            }
             rows.push(row);
         }
         rows
@@ -222,7 +225,7 @@ fn grouping_scores_hidden_labels_and_exact_notional() -> Result {
     assert_eq!(score["split_pairs"], 1);
     assert_eq!(score["precision"], "0.50");
     assert_eq!(score["recall"], "0.67");
-    assert_eq!(score["exact_notional_share"], "0.33");
+    assert_eq!(score["exact_notional_share"], "0.50");
     let changed = run(&[(
         Venue::Coinbase,
         "shutdown",
@@ -348,5 +351,85 @@ fn group_boundary_respects_price_side_and_breaks() -> Result {
     let report = run(&[(Venue::Coinbase, "shutdown", rows)])?;
     assert_eq!(report["coinbase_grouping"]["correct_pairs"], 1);
     assert_eq!(report["coinbase_grouping"]["split_pairs"], 9);
+    Ok(())
+}
+
+#[test]
+fn direct_provider_is_explicit_and_separate_from_trade_id() -> Result {
+    for venue in [
+        Venue::Bybit,
+        Venue::Binance,
+        Venue::Coinbase,
+        Venue::Hyperliquid,
+    ] {
+        let report = run(&[(venue, "shutdown", vec![fixture(venue)])])?;
+        let event = &report["entries"][0]["event"];
+        assert_eq!(event["provider_id"], venue.to_string());
+        assert_eq!(event["venue"], venue.to_string());
+        assert_eq!(event["data"]["id"], "42");
+    }
+    Ok(())
+}
+
+#[test]
+fn binance_disconnect_does_not_split_coinbase_group() -> Result {
+    let first = fixture(Venue::Coinbase);
+    let mut second = first.clone();
+    second["trade_id"] = json!(43);
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let report = replay(ReplayInput {
+        segments: vec![
+            archive(a.path(), Venue::Coinbase, "rotation", &[first])?,
+            archive(
+                a.path(),
+                Venue::Binance,
+                "disconnect",
+                &[fixture(Venue::Binance)],
+            )?,
+            archive(b.path(), Venue::Coinbase, "shutdown", &[second])?,
+        ],
+    })?;
+    let json = serde_json::to_value(report)?;
+    assert_eq!(json["coinbase_grouping"]["correct_pairs"], 1);
+    assert_eq!(json["entries"][2]["venue"], "binance");
+    Ok(())
+}
+
+#[test]
+fn gap_cannot_create_common_coverage() -> Result {
+    use time::{Duration, OffsetDateTime};
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let start = OffsetDateTime::UNIX_EPOCH;
+    let mut later = fixture(Venue::Coinbase);
+    later["trade_id"] = json!(43);
+    let mut segments = vec![
+        common::archive_at(
+            a.path(),
+            Venue::Coinbase,
+            "disconnect",
+            &[fixture(Venue::Coinbase)],
+            start,
+        )?,
+        common::archive_at(
+            b.path(),
+            Venue::Coinbase,
+            "shutdown",
+            &[later],
+            start + Duration::seconds(10),
+        )?,
+    ];
+    for venue in [Venue::Binance, Venue::Bybit, Venue::Hyperliquid] {
+        segments.push(common::archive_at(
+            a.path(),
+            venue,
+            "shutdown",
+            &[fixture(venue)],
+            start + Duration::seconds(5),
+        )?);
+    }
+    let report = serde_json::to_value(replay(ReplayInput { segments })?)?;
+    assert!(report.get("coverage").is_none());
     Ok(())
 }

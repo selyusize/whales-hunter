@@ -32,16 +32,24 @@ pub struct Coverage {
 // Секунды с исполнениями в пересечении интервалов приёма четырёх лент.
 // Отсутствие сделок за секунду само по себе не доказывает разрыв.
 pub fn compare<'a>(
-    events: impl Iterator<Item = &'a MarketEvent> + Clone,
+    events: impl Iterator<Item = Result<&'a MarketEvent, Option<MarketVenue>>> + Clone,
 ) -> Result<Option<Coverage>, Error> {
     let mut bounds = HashMap::new();
     let mut streams = BTreeMap::new();
-    for e in events.clone() {
+    for entry in events.clone() {
+        // Отчёт описывает только один непрерывный интервал на площадку.
+        let Ok(e) = entry else { return Ok(None) };
         let Some(received) = e.received_at else {
             continue;
         };
 
-        let (first, last) = bounds.entry(e.venue).or_insert((received, received));
+        let (first, last, session) =
+            bounds
+                .entry(e.venue)
+                .or_insert((received, received, e.session_id));
+        if *session != e.session_id {
+            return Ok(None);
+        }
         *first = (*first).min(received);
         *last = (*last).max(received);
         streams
@@ -70,7 +78,7 @@ pub fn compare<'a>(
     if start > end {
         return Ok(None);
     }
-    for e in events {
+    for e in events.flatten() {
         let (Some(at), MarketData::Trade(t)) = (e.received_at, &e.data) else {
             continue;
         };

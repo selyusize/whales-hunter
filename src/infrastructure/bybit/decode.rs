@@ -114,6 +114,7 @@ pub fn decode(frame: &RawFrame) -> Result<Vec<MarketEvent>, DecodeError> {
     };
     let envelope = |event_index, exchange_time_ms, exchange_sequence, data| MarketEvent {
         venue: MarketVenue::Bybit,
+        provider_id: MarketVenue::Bybit,
         market: MarketKind::LinearPerpetual,
         symbol: symbol.to_owned(),
         base: base.to_owned(),

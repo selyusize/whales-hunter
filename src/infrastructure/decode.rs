@@ -6,6 +6,18 @@ use crate::{
     },
 };
 use rust_decimal::Decimal;
+
+impl From<Venue> for MarketVenue {
+    fn from(venue: Venue) -> Self {
+        match venue {
+            Venue::Bybit => Self::Bybit,
+            Venue::Binance => Self::Binance,
+            Venue::Coinbase => Self::Coinbase,
+            Venue::Hyperliquid => Self::Hyperliquid,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
     #[error("Некорректный JSON: {0}")]
@@ -52,29 +64,20 @@ pub(crate) fn event(
     sequence: Option<u64>,
     data: MarketData,
 ) -> Result<MarketEvent, DecodeError> {
-    let (venue, market, base, quote) = match (frame.venue, symbol) {
-        (Venue::Binance, "BTCUSDT" | "ETHUSDT") => (
-            MarketVenue::Binance,
-            MarketKind::LinearPerpetual,
-            &symbol[..3],
-            "USDT",
-        ),
-        (Venue::Coinbase, "BTC-USD" | "ETH-USD") => {
-            (MarketVenue::Coinbase, MarketKind::Spot, &symbol[..3], "USD")
+    let (market, base, quote) = match (frame.venue, symbol) {
+        (Venue::Binance, "BTCUSDT" | "ETHUSDT") => {
+            (MarketKind::LinearPerpetual, &symbol[..3], "USDT")
         }
-        (Venue::Hyperliquid, "BTC" | "ETH") => (
-            MarketVenue::Hyperliquid,
-            MarketKind::Perpetual,
-            symbol,
-            "USD",
-        ),
+        (Venue::Coinbase, "BTC-USD" | "ETH-USD") => (MarketKind::Spot, &symbol[..3], "USD"),
+        (Venue::Hyperliquid, "BTC" | "ETH") => (MarketKind::Perpetual, symbol, "USD"),
         _ => return Err(DecodeError::Invalid("venue/symbol")),
     };
     if time_ms.is_some_and(|t| t <= 0) {
         return Err(DecodeError::Invalid("time"));
     }
     Ok(MarketEvent {
-        venue,
+        venue: frame.venue.into(),
+        provider_id: frame.venue.into(),
         market,
         symbol: symbol.into(),
         base: base.into(),

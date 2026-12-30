@@ -48,6 +48,7 @@ impl<'a> Handler<'a> {
                                     report.conflicting_trades += 1;
                                     conflicts.insert(key);
                                     report.entries.push(ReplayEntry::Gap {
+                                        venue: Some(event.venue),
                                         segment: segment.clone(),
                                         reason: format!(
                                             "Конфликт ID сделки {}: {} в кадре {}",
@@ -61,7 +62,8 @@ impl<'a> Handler<'a> {
                         }
                         report.entries.push(ReplayEntry::Event { event });
                     }
-                    SourceEntry::Gap(reason) => report.entries.push(ReplayEntry::Gap {
+                    SourceEntry::Gap { venue, reason } => report.entries.push(ReplayEntry::Gap {
+                        venue,
                         segment: segment.clone(),
                         reason,
                     }),
@@ -69,11 +71,15 @@ impl<'a> Handler<'a> {
             }
         }
         let entries = report.entries.iter().map(|entry| match entry {
-            ReplayEntry::Event { event } => Some(event.as_ref()),
-            ReplayEntry::Gap { .. } => None,
+            ReplayEntry::Event { event } => Ok(event.as_ref()),
+            ReplayEntry::Gap { venue, .. } => Err(*venue),
         });
-        report.coverage = coverage::compare(entries.clone().flatten())?;
-        report.coinbase_grouping = grouping::score(entries)?;
+        report.coverage = coverage::compare(entries.clone())?;
+        report.coinbase_grouping = grouping::score(entries.filter_map(|entry| match entry {
+            Ok(event) if event.venue == MarketVenue::Coinbase => Some(Some(event)),
+            Err(None | Some(MarketVenue::Coinbase)) => Some(None),
+            _ => None,
+        }))?;
         Ok(report)
     }
 }

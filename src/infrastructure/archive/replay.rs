@@ -14,9 +14,15 @@ impl ReplaySource for ArchiveReplay {
     fn read(&self, path: &Path) -> Vec<SourceEntry> {
         let segment = match read_verified_segment(path) {
             Ok(segment) => segment,
-            Err(error) => return vec![SourceEntry::Gap(format!("Архив не прочитан: {error}"))],
+            Err(error) => {
+                return vec![SourceEntry::Gap {
+                    venue: None,
+                    reason: format!("Архив не прочитан: {error}"),
+                }];
+            }
         };
         let mut entries = Vec::new();
+        let venue = segment.frames.last().map(|frame| frame.venue.into());
         for frame in segment.frames {
             let decode = match frame.venue {
                 Venue::Bybit => bybit::decode::decode,
@@ -30,17 +36,17 @@ impl ReplaySource for ArchiveReplay {
                         .into_iter()
                         .map(|event| SourceEntry::Event(Box::new(event))),
                 ),
-                Err(error) => entries.push(SourceEntry::Gap(format!(
-                    "{}: кадр {}: {error}",
-                    frame.venue, frame.sequence
-                ))),
+                Err(error) => entries.push(SourceEntry::Gap {
+                    venue: Some(frame.venue.into()),
+                    reason: format!("{}: кадр {}: {error}", frame.venue, frame.sequence),
+                }),
             }
         }
         if !matches!(segment.end.as_str(), "rotation" | "shutdown") {
-            entries.push(SourceEntry::Gap(format!(
-                "Сегмент завершился с разрывом: {}",
-                segment.end
-            )));
+            entries.push(SourceEntry::Gap {
+                venue,
+                reason: format!("Сегмент завершился с разрывом: {}", segment.end),
+            });
         }
         entries
     }

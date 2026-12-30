@@ -1,4 +1,4 @@
-use crate::observation::entity::market_event::market_event::MarketEvent;
+use crate::observation::entity::market_event::market_event::{MarketEvent, MarketVenue};
 use crate::observation::service::{coverage::Coverage, grouping::Score};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -12,8 +12,14 @@ pub type ReplayInput = Command;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReplayEntry {
-    Event { event: Box<MarketEvent> },
-    Gap { segment: PathBuf, reason: String },
+    Event {
+        event: Box<MarketEvent>,
+    },
+    Gap {
+        venue: Option<MarketVenue>,
+        segment: PathBuf,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Default, Eq, PartialEq, Serialize)]

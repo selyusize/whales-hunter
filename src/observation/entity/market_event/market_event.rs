@@ -111,6 +111,7 @@ pub enum MarketData {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MarketEvent {
     pub venue: MarketVenue,
+    pub provider_id: MarketVenue,
     pub market: MarketKind,
     pub symbol: String,
     pub base: String,
