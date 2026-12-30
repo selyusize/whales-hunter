@@ -3,11 +3,19 @@ use crate::observation::service::{coverage::Coverage, grouping::Score};
 use serde::Serialize;
 use std::path::PathBuf;
 
-pub struct Command {
+pub struct ReplayInput {
     pub segments: Vec<PathBuf>,
 }
 
-pub type ReplayInput = Command;
+pub const DEDUP_LIMIT: usize =
+    crate::observation::entity::instrument::instrument::TRADE_CACHE_LIMIT;
+
+pub struct Command<'a> {
+    pub input: ReplayInput,
+    pub export: Option<Export<'a>>,
+}
+
+pub type Export<'a> = &'a mut dyn FnMut(&ReplayEntry) -> Result<(), crate::Error>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

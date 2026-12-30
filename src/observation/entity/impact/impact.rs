@@ -8,6 +8,9 @@ pub enum ImpactMissing {
     UnknownBlockFlag,
     InstrumentMismatch,
     MissingStartBook,
+    MissingEngineTime,
+    MissingExchangeTime,
+    AmbiguousBookTime,
     LateStartBook,
     BookGap,
     StaleBook,
@@ -44,7 +47,23 @@ pub struct Impact {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BookTiming {
+    pub source: BookTimeSource,
+    pub resolution_ms: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookTimeSource {
+    BybitCts,
+    CoinbaseTime,
+    ExchangeTime,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ImpactAssessment {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<BookTiming>,
     pub impact: Option<Impact>,
     pub missing: Option<ImpactMissing>,
 }

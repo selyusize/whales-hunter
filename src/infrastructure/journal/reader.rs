@@ -48,7 +48,10 @@ impl JournalReader {
                 Entry::Header(header) => {
                     if !self.chain.is_empty()
                         || header.version != format::VERSION
-                        || header.engine != format::ENGINE
+                        || !matches!(
+                            header.engine.as_str(),
+                            format::ENGINE | format::LEGACY_ENGINE
+                        )
                         || header.profiles_sha256 != format::digest(&header.profiles)?
                     {
                         return Err(Error::Integrity);

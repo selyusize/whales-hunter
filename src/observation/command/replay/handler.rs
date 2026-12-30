@@ -1,4 +1,4 @@
-use super::command::{Command, ReplayEntry, ReplayReport};
+use super::command::{Command, DEDUP_LIMIT, ReplayEntry, ReplayReport};
 use crate::{
     Error,
     observation::{
@@ -10,7 +10,7 @@ use crate::{
         service::{coverage, grouping},
     },
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub struct Handler<'a> {
     source: &'a dyn ReplaySource,
@@ -21,25 +21,35 @@ impl<'a> Handler<'a> {
         Self { source }
     }
 
-    pub fn handle(&self, command: Command) -> Result<ReplayReport, Error> {
-        if command.segments.is_empty() {
+    pub fn handle(&self, command: Command<'_>) -> Result<ReplayReport, Error> {
+        let Command { input, mut export } = command;
+        if input.segments.is_empty() {
             return Err(Error::Config("Укажите хотя бы один сегмент".into()));
         }
         let mut report = ReplayReport::default();
+        let streaming = export.is_some();
+        let mut order = HashMap::new();
         let mut seen = HashMap::new();
         let mut conflicts = HashSet::new();
         let mut continuity = Continuity::default();
-        for segment in command.segments {
+        let mut emit = |entry| -> Result<(), Error> {
+            if let Some(write) = export.as_mut() {
+                return write(&entry);
+            }
+            report.entries.push(entry);
+            Ok(())
+        };
+        for segment in input.segments {
             for entry in self.source.read(&segment) {
                 match entry {
                     SourceEntry::Boundary(boundary) => {
                         let venue = boundary.venue;
                         if let Some(reason) = continuity.observe(boundary) {
-                            report.entries.push(ReplayEntry::Gap {
+                            emit(ReplayEntry::Gap {
                                 venue: Some(venue),
                                 segment: segment.clone(),
                                 reason,
-                            });
+                            })?;
                         }
                     }
                     SourceEntry::Event(event) => {
@@ -61,28 +71,42 @@ impl<'a> Handler<'a> {
                                 } else {
                                     report.conflicting_trades += 1;
                                     conflicts.insert(key);
-                                    report.entries.push(ReplayEntry::Gap {
+                                    emit(ReplayEntry::Gap {
                                         venue: Some(event.venue),
                                         segment: segment.clone(),
                                         reason: format!(
                                             "Конфликт ID сделки {}: {} в кадре {}",
                                             trade.id, event.symbol, event.frame_sequence
                                         ),
-                                    });
+                                    })?;
                                 }
                                 continue;
                             }
+                            if streaming {
+                                let stream = (event.venue, event.market, event.symbol.clone());
+                                let ids = order.entry(stream).or_insert_with(VecDeque::new);
+                                if ids.len() == DEDUP_LIMIT
+                                    && let Some(expired) = ids.pop_front()
+                                {
+                                    seen.remove(&expired);
+                                    conflicts.remove(&expired);
+                                }
+                                ids.push_back(key.clone());
+                            }
                             seen.insert(key, (trade.clone(), event.exchange_at));
                         }
-                        report.entries.push(ReplayEntry::Event { event });
+                        emit(ReplayEntry::Event { event })?;
                     }
-                    SourceEntry::Gap { venue, reason } => report.entries.push(ReplayEntry::Gap {
+                    SourceEntry::Gap { venue, reason } => emit(ReplayEntry::Gap {
                         venue,
                         segment: segment.clone(),
                         reason,
-                    }),
+                    })?,
                 }
             }
+        }
+        if streaming {
+            return Ok(report);
         }
         let entries = report.entries.iter().map(|entry| match entry {
             ReplayEntry::Event { event } => Ok(event.as_ref()),

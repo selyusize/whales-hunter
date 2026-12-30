@@ -283,6 +283,7 @@ fn timed_comparison_counts_late_rows_and_merges_overlaps() -> Result<(), whales:
             event(trade(1, Side::Buy, 150_000, 2500), 2550),
             tick(3350),
             event(trade(2, Side::Sell, 150_000, 2500), 3800),
+            event(trade(2, Side::Sell, 150_000, 2500), 3801),
             tick(5000),
         ],
     })?;
@@ -291,7 +292,11 @@ fn timed_comparison_counts_late_rows_and_merges_overlaps() -> Result<(), whales:
     assert_eq!(report.fixed.raw_signals, 2);
     assert_eq!(report.fixed.distinct_late_trades, 1);
     assert_eq!(report.sliding.distinct_late_trades, 1);
-    assert!(report.sliding.late_window_rows > report.fixed.late_window_rows);
+    assert_eq!(report.fixed.late_window_rows, 1);
+    assert_eq!(report.sliding.late_window_rows, 5);
+    let json = serde_json::to_value(&report)?;
+    assert_eq!(json["sliding"]["late_duplicate_rows"], 5);
+    assert_eq!(json["fixed"]["late_duplicate_rows"], 1);
     assert!(report.sliding.repeated_signals > 0);
     assert_eq!(report.fixed.episodes[0].first.available_at_ms, 3800);
     assert_eq!(report.sliding.episodes[0].first.available_at_ms, 3350);
@@ -340,5 +345,42 @@ fn unknown_bybit_block_flag_is_separate_and_not_pressure() -> Result<(), whales:
     assert_eq!(result.unknown_block_notional, Decimal::from(200_000));
     assert!(!result.pressure_known);
     assert!(result.signals.is_empty());
+    Ok(())
+}
+
+#[test]
+fn late_duplicates_keep_first_arrival_and_do_not_rewrite_signals() -> Result<(), whales::Error> {
+    let report = detect_flow(run(vec![
+        event(trade(1, Side::Buy, 120_000, 1500), 1600),
+        tick(2750),
+        event(trade(1, Side::Buy, 120_000, 1500), 2751),
+        event(trade(2, Side::Sell, 200_000, 1600), 2752),
+        event(trade(2, Side::Sell, 200_000, 1600), 2753),
+        event(trade(2, Side::Sell, 210_000, 1600), 2754),
+        event(trade(1, Side::Sell, 140_000, 1500), 2755),
+        event(trade(1, Side::Sell, 140_000, 1500), 2756),
+    ]))?;
+    assert_eq!(report.corrections.len(), 2);
+    assert_eq!(report.corrections[0].received_ms, Some(2752));
+    assert_eq!(report.corrections[0].trade.price, Decimal::from(200_000));
+    assert_eq!(report.corrections[1].received_ms, Some(2755));
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.complete);
+    assert_eq!(report.net, Decimal::from(120_000));
+    assert_eq!(report.signals.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn late_hyperliquid_id_includes_execution_time() -> Result<(), whales::Error> {
+    let mut instrument = key();
+    instrument.venue = MarketVenue::Hyperliquid;
+    let mut window = Window::new(instrument, 1000, 1000, 750, 1000)?;
+    window.advance(2750);
+    for at in [1200, 1200, 1300] {
+        window.push(trade(1, Side::Buy, 100, at))?;
+    }
+    assert_eq!(window.trades().count(), 0);
+    assert_eq!(window.corrections().len(), 2);
     Ok(())
 }

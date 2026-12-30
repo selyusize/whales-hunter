@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub(super) const MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub(super) const SEGMENT_RESERVATION: u64 = MAX_BYTES + 512 * 1024;
+pub(super) const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+pub(super) const MAX_FRAMES: u64 = 1_000_000;
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
@@ -41,6 +46,9 @@ pub(super) fn manifest_key(key: &str) -> Result<String, StorageError> {
 
 impl Manifest {
     pub fn parse(raw: &[u8], key: &str, size: u64) -> Result<Self, StorageError> {
+        if raw.len() as u64 > MAX_MANIFEST_BYTES || size > SEGMENT_RESERVATION {
+            return Err(StorageError::Integrity);
+        }
         let mut m: Self = serde_json::from_slice(raw).map_err(|_| StorageError::Integrity)?;
         if m.version == 0 && m.key.is_empty() && m.stored_bytes == 0 {
             m.version = 1;
@@ -52,6 +60,8 @@ impl Manifest {
             || m.stored_bytes != size
             || size == 0
             || m.first > m.last
+            || m.last - m.first >= MAX_FRAMES
+            || m.bytes > MAX_BYTES
             || m.bytes == 0
             || m.sha256.len() != 64
             || !m.sha256.bytes().all(|b| b.is_ascii_hexdigit())

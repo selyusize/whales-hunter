@@ -1,5 +1,7 @@
 use crate::observation::entity::{
-    context_history::context_history::{Context, ContextHistory, ContextMissing, ContextValue},
+    context_history::context_history::{
+        Context, ContextHistory, ContextMissing, ContextValue, TickerEntry,
+    },
     market_event::market_event::Side,
 };
 use rust_decimal::Decimal;
@@ -41,9 +43,21 @@ pub fn context_at(cutoff: i64, history: &ContextHistory) -> Context {
         .find(|at| **at <= cutoff)
         .copied();
     let latest = |field, at: i64| {
+        // Граница снимка определяется порядком приёма даже при одинаковых мс.
+        // Для OI минутной давности нужна версия, доступная тогда.
+        let from = history
+            .values
+            .iter()
+            .rposition(|entry| matches!(entry, TickerEntry::Snapshot(t) if *t <= at))
+            .map_or(0, |i| i + 1);
         history
             .values
             .iter()
+            .skip(from)
+            .filter_map(|entry| match entry {
+                TickerEntry::Value(sample) => Some(sample),
+                TickerEntry::Snapshot(_) => None,
+            })
             .filter(|sample| {
                 sample.field == field
                     && sample.exchange_ms <= at

@@ -14,5 +14,5 @@ pub enum SourceEntry {
 }
 
 pub trait ReplaySource {
-    fn read(&self, path: &Path) -> Vec<SourceEntry>;
+    fn read(&self, path: &Path) -> Box<dyn Iterator<Item = SourceEntry>>;
 }

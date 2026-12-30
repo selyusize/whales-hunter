@@ -14,13 +14,14 @@ pub(crate) struct BookSample {
 pub(crate) enum BookEntry {
     Sample(BookSample),
     Gap(i64),
+    Untimed(i64),
 }
 
 impl BookEntry {
     pub fn received_ms(&self) -> i64 {
         match self {
             Self::Sample(sample) => sample.received_ms,
-            Self::Gap(at) => *at,
+            Self::Gap(at) | Self::Untimed(at) => *at,
         }
     }
 }
@@ -73,6 +74,15 @@ impl BookHistory {
         }));
         self.trim(received_ms);
         Ok(())
+    }
+
+    pub(crate) fn untimed(&mut self, received_ms: i64) {
+        self.entries.push_back(BookEntry::Untimed(received_ms));
+        self.trim(received_ms);
+    }
+
+    pub(crate) fn has_time(&self) -> bool {
+        matches!(self.entries.back(), Some(BookEntry::Sample(_)))
     }
 
     pub fn gap(&mut self, received_ms: i64) {

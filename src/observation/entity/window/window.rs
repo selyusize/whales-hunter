@@ -87,6 +87,8 @@ pub struct Window {
     unknown_block_notional: Decimal,
     seen: HashMap<(String, Option<i64>), Trade>,
     corrections: Vec<Correction>,
+    late_ids: HashMap<(String, Option<i64>), usize>,
+    pub(crate) late_duplicate_rows: usize,
 }
 
 impl Window {
@@ -120,6 +122,8 @@ impl Window {
             unknown_block_notional: Decimal::ZERO,
             seen: HashMap::new(),
             corrections: Vec::new(),
+            late_ids: HashMap::new(),
+            late_duplicate_rows: 0,
         })
     }
 
@@ -137,6 +141,7 @@ impl Window {
         );
         if let Some(first) = self.seen.get(&id) {
             if first == &trade {
+                self.late_duplicate_rows += usize::from(self.closed());
                 return Ok(());
             }
             if !self.closed() {
@@ -145,6 +150,20 @@ impl Window {
             }
         }
         if self.closed() {
+            if let Some(&index) = self.late_ids.get(&id) {
+                if self.corrections[index].trade != trade {
+                    return Err(Error::Archive("Конфликт ID поздней сделки".into()));
+                }
+                self.late_duplicate_rows += 1;
+                return Ok(());
+            }
+            if trade.id.is_empty() || self.late_ids.len() >= 100_000 {
+                return Err(Error::Archive(
+                    "Недопустимый ID или превышен лимит коррекций".into(),
+                ));
+            }
+            trade_amount(&trade)?;
+            self.late_ids.insert(id, self.corrections.len());
             self.corrections.push(Correction { trade, received_ms });
             return Ok(());
         }

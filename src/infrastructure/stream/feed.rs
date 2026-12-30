@@ -97,6 +97,7 @@ pub(super) fn ingest(
     channel: &str,
     value: &Value,
     at: Instant,
+    report: &mut super::report::Report,
 ) -> Result<Vec<RecoveryRequest>, Error> {
     let mut recoveries = Vec::new();
     let decode = match frame.venue {
@@ -108,6 +109,14 @@ pub(super) fn ingest(
     match decode(frame) {
         Ok(events) => {
             for event in events {
+                let received = frame
+                    .received_at
+                    .unix_timestamp_nanos()
+                    .div_euclid(1_000_000);
+                let lag = event
+                    .exchange_time_ms
+                    .and_then(|ms| i64::try_from(received - i128::from(ms)).ok());
+                report.decoded(channel, &event.symbol, lag);
                 if let Some(symbol) = sink(FeedInput::TimedEvent {
                     event: Box::new(event),
                     at,
@@ -117,7 +126,7 @@ pub(super) fn ingest(
             }
         }
         Err(error) => {
-            let channel = match channel {
+            let source = match channel {
                 "publicTrade" | "aggTrade" | "matches" | "trades" => SourceChannel::Trades,
                 "orderbook.50" | "level2_batch" => SourceChannel::Book,
                 "tickers" => SourceChannel::Ticker,
@@ -146,16 +155,19 @@ pub(super) fn ingest(
                         .all(|symbol| keys.iter().any(|key| key.symbol == *symbol))
             });
             for key in keys {
-                if (!targeted
-                    || symbols
+                if targeted
+                    && !symbols
                         .as_ref()
-                        .is_some_and(|symbols| symbols.contains(&key.symbol.as_str())))
-                    && let Some(symbol) = sink(FeedInput::Gap {
-                        key,
-                        session_id: frame.session_id,
-                        channel,
-                    })?
+                        .is_some_and(|symbols| symbols.contains(&key.symbol.as_str()))
                 {
+                    continue;
+                }
+                report.decode_gap(channel, &key.symbol);
+                if let Some(symbol) = sink(FeedInput::Gap {
+                    key,
+                    session_id: frame.session_id,
+                    channel: source,
+                })? {
                     recoveries.push(symbol);
                 }
             }

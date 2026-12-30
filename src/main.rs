@@ -134,6 +134,7 @@ async fn main() -> Result<(), whales::Error> {
     }
     if operation.as_deref() == Some("replay") {
         let mut args = std::env::args_os().skip(2).peekable();
+        let ndjson = args.next_if(|arg| arg == "--ndjson").is_some();
         let history = args.next_if(|arg| arg == "--history").is_some();
         let coverage = if !history && args.next_if(|arg| arg == "--csv-coverage").is_some() {
             let usage =
@@ -155,6 +156,20 @@ async fn main() -> Result<(), whales::Error> {
             return Err(whales::Error::Config(
                 "replay принимает только пути. Для CSV доступен только анализ сделок A/B".into(),
             ));
+        }
+        if ndjson {
+            if coverage.is_some()
+                || segments.iter().any(|path| {
+                    !path
+                        .extension()
+                        .is_some_and(|ext| ext == "zst" || ext == "gap")
+                })
+            {
+                return Err(whales::Error::Config(
+                    "replay --ndjson [--history] SEGMENT.zst|MARKER.gap ...".into(),
+                ));
+            }
+            return whales::export_replay(whales::ReplayInput { segments }, history).await;
         }
         if history {
             let report = whales::replay_history(whales::ReplayInput { segments }).await?;

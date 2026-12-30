@@ -1,6 +1,8 @@
 use crate::{
     Error,
-    observation::entity::market_event::market_event::{MarketData, MarketEvent, MarketVenue, Side},
+    observation::entity::market_event::market_event::{
+        MarketData, MarketEvent, MarketKind, MarketVenue, Side,
+    },
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -10,6 +12,12 @@ use time::OffsetDateTime;
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct Stream {
     pub venue: MarketVenue,
+    pub provider_id: MarketVenue,
+    pub market: MarketKind,
+    #[serde(with = "time::serde::rfc3339")]
+    pub first_received_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_received_at: OffsetDateTime,
     pub symbol: String,
     pub base: String,
     pub quote: String,
@@ -34,30 +42,27 @@ pub struct Coverage {
 pub fn compare<'a>(
     events: impl Iterator<Item = Result<&'a MarketEvent, Option<MarketVenue>>> + Clone,
 ) -> Result<Option<Coverage>, Error> {
-    let mut bounds = HashMap::new();
+    let mut sessions = HashMap::new();
     let mut streams = BTreeMap::new();
     for entry in events.clone() {
         // Отчёт описывает только один непрерывный интервал на площадку.
         let Ok(e) = entry else { return Ok(None) };
         let Some(received) = e.received_at else {
-            continue;
+            return Ok(None);
         };
-
-        let (first, last, session) =
-            bounds
-                .entry(e.venue)
-                .or_insert((received, received, e.session_id));
-        if *session != e.session_id {
+        if *sessions.entry(e.venue).or_insert(e.session_id) != e.session_id {
             return Ok(None);
         }
-        *first = (*first).min(received);
-        *last = (*last).max(received);
-        streams
+        let (row, _) = streams
             .entry((e.venue, e.symbol.as_str()))
             .or_insert_with(|| {
                 (
                     Stream {
                         venue: e.venue,
+                        provider_id: e.provider_id,
+                        market: e.market,
+                        first_received_at: received,
+                        last_received_at: received,
                         symbol: e.symbol.clone(),
                         base: e.base.clone(),
                         quote: e.quote.clone(),
@@ -69,12 +74,29 @@ pub fn compare<'a>(
                     HashSet::new(),
                 )
             });
+        if row.provider_id != e.provider_id
+            || row.market != e.market
+            || row.base != e.base
+            || row.quote != e.quote
+        {
+            return Ok(None);
+        }
+        row.first_received_at = row.first_received_at.min(received);
+        row.last_received_at = row.last_received_at.max(received);
     }
-    if bounds.len() != 4 {
+    if sessions.len() != 4 {
         return Ok(None);
     }
-    let start = bounds.values().map(|b| b.0).max().ok_or(Error::Integrity)?;
-    let end = bounds.values().map(|b| b.1).min().ok_or(Error::Integrity)?;
+    let start = streams
+        .values()
+        .map(|(row, _)| row.first_received_at)
+        .max()
+        .ok_or(Error::Integrity)?;
+    let end = streams
+        .values()
+        .map(|(row, _)| row.last_received_at)
+        .min()
+        .ok_or(Error::Integrity)?;
     if start > end {
         return Ok(None);
     }

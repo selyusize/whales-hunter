@@ -56,7 +56,12 @@ pub(crate) async fn run_with_sink(
         Venue::Coinbase => coinbase::socket::protocol(),
         Venue::Hyperliquid => hyperliquid::socket::protocol(),
     };
-    let mut report = report::Report::new(venue, &protocol.channels);
+    let symbols = feed::keys(venue).map(|key| key.symbol);
+    let mut report = report::Report::new(
+        venue,
+        &protocol.channels,
+        if sink.is_some() { &symbols } else { &[] },
+    );
     let mut retries = 0;
     let mut writer = Writer::new(
         config.dir.clone(),
@@ -105,6 +110,8 @@ pub(crate) async fn run_with_sink(
                         continue;
                     }
                 };
+                let queue_lag = at.elapsed();
+                let depth = rx.len() + 1;
                 writer.append(&frame)?;
                 recorded.store(true, Ordering::Release);
                 let json = serde_json::from_str::<Value>(&frame.payload);
@@ -133,10 +140,12 @@ pub(crate) async fn run_with_sink(
                         feedback.send_modify(|s| s.rejected = true);
                     }
                     Event::Data(channel, ms) => {
-                        if !report.count(&frame, channel, ms, &writer)? {
+                        if !report.count(&frame, channel, ms, queue_lag, depth) {
                             feedback.send_modify(|s| s.rejected = true);
                         } else if let (Some(sink), Ok(value)) = (&worker_sink, &json) {
-                            for request in feed::ingest(sink, &frame, channel, value, at)? {
+                            for request in
+                                feed::ingest(sink, &frame, channel, value, at, &mut report)?
+                            {
                                 match request {
                                     feed::RecoveryRequest::Trades(symbol) => {
                                         if !feedback.borrow().reconnect_trades {
@@ -153,6 +162,7 @@ pub(crate) async fn run_with_sink(
                                 }
                             }
                         }
+                        report.periodic(&writer)?;
                     }
                 }
             }

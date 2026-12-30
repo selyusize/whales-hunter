@@ -155,7 +155,11 @@ async fn resumes_after_object_before_manifest_and_scopes_verification() -> Resul
     assert_eq!(report.matched, ["live/bybit.zst"]);
     assert!(report.uploaded.is_empty());
     assert_eq!(remote.list().await?, ["live/bybit.json", "live/bybit.zst"]);
-    assert_eq!(restarted.sync_pending().await?.verified, 1);
+    let cached = restarted.sync_pending().await?;
+    assert_eq!(cached.verified, 0);
+    let json = serde_json::to_value(cached)?;
+    assert_eq!(json["cached"][0]["key"], "live/bybit.zst");
+    assert!(json["cached"][0]["verified_at"].is_string());
     let other = tempfile::tempdir()?;
     fs::create_dir(other.path().join("live"))?;
     let files = Local::new(other.path().into());
@@ -758,6 +762,10 @@ async fn rotated_control_is_one_verified_history_item() -> Result {
         replay_research(remote_path.clone())?.final_sha256,
         replay.final_sha256
     );
+    let cached = serde_json::to_value(sync.sync_pending().await?)?;
+    assert_eq!(cached["verified"], 0);
+    assert_eq!(cached["cached"][0]["key"], key);
+    assert!(cached["cached"][0]["verified_at"].is_string());
     let middle = path.with_added_extension("000001");
     let other = path.with_added_extension("000002");
     let original = fs::read(&middle)?;

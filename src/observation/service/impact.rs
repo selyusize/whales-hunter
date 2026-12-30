@@ -1,8 +1,8 @@
 use crate::observation::entity::{
     book::book::BookState,
     book_history::book_history::{BookEntry, BookHistory, BookSample},
-    impact::impact::{Impact, ImpactAssessment, ImpactMissing},
-    market_event::market_event::Side,
+    impact::impact::{BookTimeSource, BookTiming, Impact, ImpactAssessment, ImpactMissing},
+    market_event::market_event::{MarketVenue, Side},
     window::window::Window,
 };
 use rust_decimal::Decimal;
@@ -15,10 +15,19 @@ pub fn measure(window: &Window, books: &BookHistory) -> Option<Impact> {
 pub fn impact_assessment(window: &Window, books: &BookHistory) -> ImpactAssessment {
     match assess(window, books) {
         Ok(impact) => ImpactAssessment {
+            timing: Some(BookTiming {
+                source: match books.key.venue {
+                    MarketVenue::Bybit => BookTimeSource::BybitCts,
+                    MarketVenue::Coinbase => BookTimeSource::CoinbaseTime,
+                    _ => BookTimeSource::ExchangeTime,
+                },
+                resolution_ms: 1,
+            }),
             impact: Some(impact),
             missing: None,
         },
         Err(missing) => ImpactAssessment {
+            timing: None,
             impact: None,
             missing: Some(missing),
         },
@@ -42,18 +51,24 @@ fn assess(window: &Window, books: &BookHistory) -> Result<Impact, ImpactMissing>
     let cutoff = window
         .closed_at_ms()
         .ok_or(ImpactMissing::WindowIncomplete)?;
-    let mut baseline: Option<usize> = None;
+    let untimed = if books.key.venue == MarketVenue::Bybit {
+        ImpactMissing::MissingEngineTime
+    } else {
+        ImpactMissing::MissingExchangeTime
+    };
+    let mut baseline = Err(ImpactMissing::MissingStartBook);
     for (index, entry) in books.entries.iter().enumerate() {
         if entry.received_ms() > start {
             break;
         }
         match entry {
-            BookEntry::Gap(_) => baseline = None,
-            BookEntry::Sample(sample) if sample.exchange_ms <= start => baseline = Some(index),
+            BookEntry::Gap(_) => baseline = Err(ImpactMissing::MissingStartBook),
+            BookEntry::Untimed(_) => baseline = Err(untimed),
+            BookEntry::Sample(sample) if sample.exchange_ms <= start => baseline = Ok(index),
             _ => {}
         }
     }
-    let index = baseline.ok_or(ImpactMissing::MissingStartBook)?;
+    let index = baseline?;
     let mut samples = Vec::new();
     for entry in books
         .entries
@@ -63,6 +78,7 @@ fn assess(window: &Window, books: &BookHistory) -> Result<Impact, ImpactMissing>
     {
         match entry {
             BookEntry::Gap(_) => return Err(ImpactMissing::BookGap),
+            BookEntry::Untimed(_) => return Err(untimed),
             BookEntry::Sample(sample)
                 if sample.exchange_ms < start && sample.received_ms > start =>
             {
@@ -83,6 +99,12 @@ fn assess(window: &Window, books: &BookHistory) -> Result<Impact, ImpactMissing>
     }
     if samples.len() < 2 {
         return Err(ImpactMissing::MissingEndBook);
+    }
+    if samples
+        .windows(2)
+        .any(|p| p[0].exchange_ms == p[1].exchange_ms)
+    {
+        return Err(ImpactMissing::AmbiguousBookTime);
     }
     calculate(window, books.tick_size, &samples).ok_or(ImpactMissing::Arithmetic)
 }

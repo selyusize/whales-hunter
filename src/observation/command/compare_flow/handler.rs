@@ -66,6 +66,8 @@ impl Handler {
                 raw_signals: 0,
                 repeated_signals: 0,
                 late_window_rows: 0,
+                late_duplicate_rows: 0,
+                late_rejected_rows: 0,
                 distinct_late_trades: 0,
                 episodes: Vec::new(),
             };
@@ -102,9 +104,12 @@ impl Handler {
                     if window
                         .accept(trade.clone(), Some(observation.received_ms))
                         .is_err()
-                        && !window.closed()
                     {
-                        window.gap();
+                        if window.closed() {
+                            result.late_rejected_rows += 1;
+                        } else {
+                            window.gap();
+                        }
                     }
                 }
                 if let Some(at) = close_at {
@@ -137,10 +142,13 @@ impl Handler {
                         });
                     }
                 }
+                result.late_duplicate_rows += window.late_duplicate_rows;
                 let corrections = window.corrections();
                 result.late_window_rows += corrections.len();
                 for correction in corrections {
-                    late.insert((correction.trade.id, correction.trade.executed_at_ms));
+                    let time = (command.key.venue == crate::MarketVenue::Hyperliquid)
+                        .then_some(correction.trade.executed_at_ms);
+                    late.insert((correction.trade.id, time));
                 }
             }
             result.distinct_late_trades = late.len();

@@ -609,3 +609,95 @@ fn csv_sliding_threshold_survives_zero_fixed_threshold() -> Result<(), Box<dyn s
     );
     Ok(())
 }
+
+#[test]
+fn oversized_manifest_becomes_gap() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = segment(dir.path(), &[packet(&[trade(1, "100.01")])])?;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path.with_extension("json"))?
+        .write_all(&[b' '; 65536])?;
+    let report = replay(ReplayInput {
+        segments: vec![path],
+    })?;
+    assert!(matches!(
+        report.entries.as_slice(),
+        [ReplayEntry::Gap { .. }]
+    ));
+    Ok(())
+}
+
+#[test]
+fn ndjson_streams_entries_and_finishes_with_dedup_counts() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = segment(
+        dir.path(),
+        &[
+            packet(&[trade(1, "100.01"), trade(1, "100.01")]),
+            packet(&[trade(1, "100.02"), trade(2, "100.03")]),
+        ],
+    )?;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_whales"))
+        .args(["replay", "--ndjson"])
+        .arg(path)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<Value>, _>>()?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["kind"], "event");
+    assert_eq!(rows[1]["kind"], "gap");
+    assert_eq!(rows[2]["kind"], "event");
+    assert_eq!(
+        rows[3],
+        json!({"kind":"summary","duplicate_trades":1,"conflicting_trades":1,"dedup_limit_per_stream":16384})
+    );
+    Ok(())
+}
+
+#[test]
+fn ndjson_history_evicts_only_the_busy_stream() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let live = dir.path().join("live");
+    std::fs::create_dir(&live)?;
+    let mut eth = packet(&[trade(0, "20")]);
+    eth["topic"] = json!("publicTrade.ETHUSDT");
+    eth["data"][0]["s"] = json!("ETHUSDT");
+    let mut packets = vec![eth.clone(), packet(&[trade(0, "100")])];
+    let trades: Vec<_> = (1..=16_384).map(|id| trade(id, "100")).collect();
+    packets.extend(trades.chunks(512).map(packet));
+    packets.extend([eth, packet(&[trade(0, "100")])]);
+    segment(&live, &packets)?;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_whales"))
+        .env_clear()
+        .env("BYBIT_HISTORY_ROOT", dir.path())
+        .args([
+            "replay",
+            "--ndjson",
+            "--history",
+            "live/bybit.zst",
+            "live/bybit.zst",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut lines = std::str::from_utf8(&output.stdout)?.lines();
+    let summary: Value = serde_json::from_str(lines.next_back().ok_or("нет итогов")?)?;
+    assert_eq!(summary["duplicate_trades"], 1);
+    assert_eq!(summary["conflicting_trades"], 0);
+    let last: Value = serde_json::from_str(lines.next_back().ok_or("нет событий")?)?;
+    assert_eq!(last["event"]["symbol"], "BTCUSDT");
+    assert_eq!(lines.count(), 16_386);
+    Ok(())
+}

@@ -17,6 +17,21 @@ pub enum ContextValue {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum TickerEntry {
+    Snapshot(i64),
+    Value(Sample),
+}
+
+impl TickerEntry {
+    fn received_ms(&self) -> i64 {
+        match self {
+            Self::Snapshot(at) => *at,
+            Self::Value(sample) => sample.received_ms,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Sample {
     pub field: ContextValue,
     pub exchange_ms: i64,
@@ -33,7 +48,7 @@ pub(crate) struct LiquidationSample {
 
 pub struct ContextHistory {
     pub(crate) key: InstrumentKey,
-    pub(crate) values: VecDeque<Sample>,
+    pub(crate) values: VecDeque<TickerEntry>,
     pub(crate) ticker_gaps: VecDeque<i64>,
     pub(crate) liquidations: VecDeque<LiquidationSample>,
     pub(crate) liquidation_coverage: VecDeque<(i64, bool)>,
@@ -66,26 +81,35 @@ impl ContextHistory {
             || self
                 .values
                 .back()
-                .is_some_and(|sample| sample.received_ms > received_ms)
+                .is_some_and(|sample| sample.received_ms() > received_ms)
         {
             self.ticker_gap(received_ms);
             return Err(Error::Integrity);
         }
-        self.values.push_back(Sample {
+        self.push_ticker(TickerEntry::Value(Sample {
             field,
             exchange_ms,
             received_ms,
             value,
-        });
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn snapshot(&mut self, received_ms: i64) {
+        self.push_ticker(TickerEntry::Snapshot(received_ms));
+    }
+
+    fn push_ticker(&mut self, entry: TickerEntry) {
+        let received_ms = entry.received_ms();
+        self.values.push_back(entry);
         while self.values.len() > 8192
             || self
                 .values
                 .front()
-                .is_some_and(|sample| received_ms.saturating_sub(sample.received_ms) > 70_000)
+                .is_some_and(|sample| received_ms.saturating_sub(sample.received_ms()) > 70_000)
         {
             self.values.pop_front();
         }
-        Ok(())
     }
 
     pub fn ticker_gap(&mut self, at: i64) {

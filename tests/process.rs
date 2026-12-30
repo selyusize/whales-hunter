@@ -7,6 +7,16 @@ use whales::read_segment;
 
 #[tokio::test]
 async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::Error>> {
+    record_fixture(false).await
+}
+
+#[tokio::test]
+async fn research_profile_only_enables_matching_instrument()
+-> Result<(), Box<dyn std::error::Error>> {
+    record_fixture(true).await
+}
+
+async fn record_fixture(profile: bool) -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let live = dir.path().join("live");
     std::fs::create_dir(&live)?;
@@ -23,6 +33,17 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
         .env("WHALES_JOURNAL_PART_BYTES", "4096")
         .env("WHALES_BUDGET_GB", "2")
         .stdout(File::create(&log)?);
+    std::fs::write(live.join("bybit-older.data"), vec![0u8; 12345])?;
+    if profile {
+        let path = dir.path().join("profiles.json");
+        let fixture = include_str!("fixtures/control-v2.ndjson")
+            .lines()
+            .next()
+            .ok_or("header")?;
+        let header: Value = serde_json::from_str(fixture)?;
+        std::fs::write(&path, serde_json::to_vec(&header["data"]["profiles"])?)?;
+        child.env("WHALES_RESEARCH_PROFILES", path);
+    }
     let mut servers = Vec::new();
     let mut expected = BTreeMap::new();
 
@@ -119,11 +140,13 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
                 assert!(rows.iter().any(|row| row["key"]["symbol"] == "ETHUSDT"
                     && row["flow_usable"] == false
                     && row["transport_ready"] == true));
-                assert!(
-                    rows.iter()
-                        .all(|row| row["detectors"]["profile_configured"] == false
-                            && row["detectors"]["net_eligible"] == false)
-                );
+                assert!(rows.iter().all(|row| {
+                    let expected = profile
+                        && row["key"]["venue"] == "bybit"
+                        && row["key"]["symbol"] == "BTCUSDT";
+                    row["detectors"]["profile_configured"] == expected
+                        && row["detectors"]["net_eligible"] == false
+                }));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -302,8 +325,37 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
     assert!(
         channels
             .iter()
-            .all(|value| value["fields"]["frames"] == 1 && value["fields"]["gaps"] == 0)
+            .all(|row| row["fields"]["frames"] == 1 && row["fields"]["max_queue_lag_us"].is_u64())
     );
+    let summaries: Vec<_> = logs
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<_, _>>()?;
+    let symbols: Vec<_> = summaries
+        .iter()
+        .map(|v| &v["fields"])
+        .filter(|v| v["message"] == "Сводка инструмента")
+        .collect();
+    assert_eq!(symbols.len(), 18);
+    assert!(symbols.iter().any(|v| v["venue"] == "bybit"
+        && v["channel"] == "publicTrade"
+        && v["symbol"] == "BTCUSDT"
+        && v["events"] == 1));
+    assert!(symbols.iter().any(|v| v["venue"] == "bybit"
+        && v["channel"] == "publicTrade"
+        && v["symbol"] == "ETHUSDT"
+        && v["events"] == 0));
+    let bybit = raw_paths
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("bybit-"))
+        })
+        .ok_or("bybit")?;
+    let stored = bybit.metadata()?.len() + bybit.with_extension("json").metadata()?.len();
+    assert!(summaries.iter().any(|v| v["fields"]["venue"] == "bybit"
+        && v["fields"]["run_archive_bytes"] == stored
+        && v["fields"]["session_gaps"] == 0));
     let states = logs
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())

@@ -1,4 +1,4 @@
-use super::manifest::Manifest;
+use super::manifest::{MAX_BYTES, MAX_FRAMES, Manifest, SEGMENT_RESERVATION};
 use crate::{Error, Venue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,9 +11,6 @@ use std::{
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
-
-const MAX_BYTES: u64 = 128 * 1024 * 1024;
-const SEGMENT_RESERVATION: u64 = MAX_BYTES + 512 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RawFrame {
@@ -42,6 +39,7 @@ pub(crate) struct Writer {
     pub dir: PathBuf,
     archives: Option<PathBuf>,
     pub budget: u64,
+    pub run_archive_bytes: u64,
     segment: Option<Segment>,
     archive_gate: Arc<Mutex<()>>,
 }
@@ -58,6 +56,7 @@ impl Writer {
             archives,
             budget,
             segment: None,
+            run_archive_bytes: 0,
             archive_gate,
         }
     }
@@ -70,6 +69,7 @@ impl Writer {
         }
         if self.segment.as_ref().is_some_and(|s| {
             s.started.elapsed() >= Duration::from_secs(3600)
+                || s.last.saturating_sub(s.first) >= MAX_FRAMES - 1
                 || s.bytes + line.len() as u64 > MAX_BYTES
         }) {
             self.close("rotation")?;
@@ -190,6 +190,10 @@ impl Writer {
             )?;
             std::fs::remove_file(segment.path.with_extension("tmp"))?;
             File::open(&self.dir)?.sync_all()?;
+            self.run_archive_bytes = self
+                .run_archive_bytes
+                .saturating_add(manifest.stored_bytes)
+                .saturating_add(file.metadata()?.len());
         }
         Ok(())
     }

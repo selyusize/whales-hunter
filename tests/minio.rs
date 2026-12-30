@@ -187,7 +187,7 @@ fn minio_outage_restart_and_remote_only_replay() -> Result {
             .success()
     );
     assert!(restarted.wait()?.success());
-    for (bucket, prefix, uploads, verified) in [
+    for (bucket, prefix, uploads, cached) in [
         ("fixtures", "one", 0, 2),
         ("fixtures", "two", 2, 0),
         ("alternate", "one", 2, 0),
@@ -205,7 +205,8 @@ fn minio_outage_restart_and_remote_only_replay() -> Result {
         );
         let report: Value = serde_json::from_slice(&sync.stdout)?;
         assert_eq!(report["uploaded"].as_array().unwrap().len(), uploads);
-        assert_eq!(report["verified"], verified);
+        assert_eq!(report["verified"], 0);
+        assert_eq!(report["cached"].as_array().ok_or("cached")?.len(), cached);
     }
     let list = command(false).arg("history-list").output()?;
     assert_eq!(

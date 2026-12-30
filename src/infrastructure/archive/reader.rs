@@ -1,8 +1,11 @@
-use super::{manifest::Manifest, writer::RawFrame};
+use super::{
+    manifest::{MAX_MANIFEST_BYTES, Manifest, SEGMENT_RESERVATION},
+    writer::RawFrame,
+};
 use crate::{Error, observation::entity::market_event::market_event::MarketVenue};
 
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::Path,
 };
 
@@ -19,12 +22,24 @@ pub(crate) fn read_verified_segment(path: &Path) -> Result<VerifiedSegment, Erro
     read_with_manifest(path, &path.with_extension("json"))
 }
 
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(Error::Integrity);
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::Integrity);
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn read_with_manifest(
     path: &Path,
     manifest_path: &Path,
 ) -> Result<VerifiedSegment, Error> {
-    let raw = std::fs::read(manifest_path)?;
-    let data = std::fs::read(path)?;
+    let raw = read_limited(manifest_path, MAX_MANIFEST_BYTES)?;
     let manifest: Manifest = serde_json::from_slice(&raw)?;
     let filename = path
         .file_name()
@@ -38,23 +53,29 @@ pub(crate) fn read_with_manifest(
     if !path.ends_with(&key) && key != format!("live/{filename}") {
         return Err(Error::Integrity);
     }
-    let manifest = Manifest::parse(&raw, &key, data.len() as u64).map_err(|_| Error::Integrity)?;
+    let manifest = Manifest::parse(&raw, &key, std::fs::metadata(path)?.len())
+        .map_err(|_| Error::Integrity)?;
+    let data = read_limited(path, manifest.stored_bytes.min(SEGMENT_RESERVATION))?;
     decode_segment(manifest, &data)
 }
 
 pub(super) fn decode_segment(manifest: Manifest, data: &[u8]) -> Result<VerifiedSegment, Error> {
     manifest.verify(data).map_err(|_| Error::Integrity)?;
-    let stream = zstd::Decoder::new(data)?;
+    let mut stream = zstd::Decoder::new(data)?;
+    stream.window_log_max(27)?;
     let mut frames = Vec::new();
     let mut venue = None;
     let mut bytes = 0;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(manifest.bytes + 1));
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? > 0 {
         if line.last() != Some(&b'\n') {
             return Err(Error::Integrity);
         }
         bytes += line.len() as u64;
+        if bytes > manifest.bytes || frames.len() as u64 > manifest.last - manifest.first {
+            return Err(Error::Integrity);
+        }
         let frame: RawFrame = serde_json::from_slice(&line)?;
         let current_venue: MarketVenue = frame.venue.into();
         if venue.is_some_and(|previous| previous != current_venue)

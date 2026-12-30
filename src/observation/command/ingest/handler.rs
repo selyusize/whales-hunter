@@ -15,11 +15,14 @@ use crate::{
         service::{context, flow, impact},
     },
 };
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Default)]
 pub struct Handler {
-    instruments: Mutex<HashMap<InstrumentKey, InstrumentState>>,
+    instruments: Mutex<HashMap<InstrumentKey, Arc<Mutex<InstrumentState>>>>,
     research_profiles: HashMap<InstrumentKey, ResearchProfile>,
 }
 
@@ -57,15 +60,21 @@ impl Handler {
             _ => None,
         };
         let mut instruments = self.instruments.lock().map_err(|_| Error::Integrity)?;
-        let state = instruments.entry(key.clone()).or_insert_with(|| {
-            let mut state = InstrumentState::new(session_id);
-            state.research = self
-                .research_profiles
-                .get(&key)
-                .cloned()
-                .map(ResearchState::new);
-            state
-        });
+        let instrument = instruments
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let mut state = InstrumentState::new(session_id);
+                state.research = self
+                    .research_profiles
+                    .get(&key)
+                    .cloned()
+                    .map(ResearchState::new);
+                Arc::new(Mutex::new(state))
+            })
+            .clone();
+        drop(instruments);
+        let mut guard = instrument.lock().map_err(|_| Error::Integrity)?;
+        let state = &mut *guard;
         let research_event = state.research.as_ref().and_then(|_| match &command.input {
             FeedInput::Event(event) | FeedInput::TimedEvent { event, .. } => {
                 Some(event.as_ref().clone())
@@ -391,19 +400,23 @@ impl Handler {
                         {
                             research.books.gap(now);
                         }
-                        if let Some((exchange, book)) = update
-                            .engine_time_ms
-                            .or(event.exchange_time_ms)
-                            .zip(state.book.state())
-                        {
+                        let time = match key.venue {
+                            MarketVenue::Bybit => update.engine_time_ms,
+                            MarketVenue::Coinbase => event.exchange_time_ms,
+                            _ => None,
+                        };
+                        if let Some((exchange, book)) = time.zip(state.book.state()) {
                             if research.books.record(exchange, now, book.clone()).is_err() {
                                 research.books.gap(now);
                             }
                         } else {
-                            research.books.gap(now);
+                            research.books.untimed(now);
                         }
                     }
                     MarketData::Ticker(update) if state.ticker_quality == Quality::Ready => {
+                        if update.update_kind == UpdateKind::Snapshot {
+                            research.context.snapshot(now);
+                        }
                         if let Some(exchange) = event.exchange_time_ms {
                             for (field, value) in [
                                 (ContextValue::Mark, update.mark_price),
@@ -491,6 +504,7 @@ impl Handler {
                 detectors.net_eligible = positive(research.config.flow.net);
                 detectors.impact_eligible = detectors.net_eligible
                     && state.book_quality == Quality::Ready
+                    && research.books.has_time()
                     && research.config.tick_size.is_some();
             }
         }
@@ -515,6 +529,42 @@ impl Handler {
             reason,
             research_observations,
             research_late_trade,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MarketKind, MarketVenue};
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn busy_btc_does_not_block_eth() -> Result<(), Box<dyn std::error::Error>> {
+        let handler = Handler::default();
+        let begin = |symbol: &str| Command {
+            input: FeedInput::Begin {
+                key: InstrumentKey {
+                    venue: MarketVenue::Bybit,
+                    market: MarketKind::LinearPerpetual,
+                    symbol: symbol.into(),
+                },
+                session_id: uuid::Uuid::nil(),
+            },
+        };
+        let btc = handler.handle(begin("BTCUSDT"))?.key;
+        let instrument = handler.instruments.lock().map_err(|_| Error::Integrity)?[&btc].clone();
+        let busy = instrument.lock().map_err(|_| Error::Integrity)?;
+        let (send, receive) = mpsc::channel();
+        thread::scope(|scope| {
+            let handler = &handler;
+            scope.spawn(move || {
+                let _ = send.send(handler.handle(begin("ETHUSDT")));
+            });
+            let result = receive.recv_timeout(Duration::from_secs(2));
+            drop(busy);
+            assert_eq!(result??.key.symbol, "ETHUSDT");
+            Ok(())
         })
     }
 }

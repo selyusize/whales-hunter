@@ -1,13 +1,23 @@
 use super::{
     gap::read_marker,
     journal_catalog,
-    manifest::{Manifest, manifest_key},
+    journal_catalog::read_data,
+    manifest::{MAX_MANIFEST_BYTES, Manifest, SEGMENT_RESERVATION, manifest_key},
     reader::decode_segment,
 };
 use crate::observation::port::history_storage::{HistoryStorage, StorageError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
+use time::OffsetDateTime;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedVerification {
+    pub key: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub verified_at: Option<OffsetDateTime>,
+}
 
 #[derive(Default, Debug, Serialize)]
 pub struct SyncReport {
@@ -18,6 +28,7 @@ pub struct SyncReport {
     pub gaps: Vec<String>,
     pub open_journals: Vec<String>,
     pub verified: usize,
+    pub cached: Vec<CachedVerification>,
     pub pending_bytes: u64,
     pub oldest_pending_seconds: u64,
 }
@@ -31,7 +42,7 @@ pub struct HistorySync<'a> {
 enum Outcome {
     Uploaded,
     Matched,
-    Verified,
+    Cached(CachedVerification),
 }
 
 impl<'a> HistorySync<'a> {
@@ -100,7 +111,7 @@ impl<'a> HistorySync<'a> {
                 continue;
             };
             match self.copy(&key, &name, meta.size).await {
-                Ok(Outcome::Verified) => report.verified += 1,
+                Ok(Outcome::Cached(stamp)) => report.cached.push(stamp),
                 Ok(Outcome::Uploaded) => report.uploaded.push(key),
                 Ok(Outcome::Matched) => report.matched.push(key),
                 Err(StorageError::Integrity | StorageError::Key) => {
@@ -132,7 +143,7 @@ impl<'a> HistorySync<'a> {
                 Err(StorageError::Unavailable)
             };
             match result {
-                Ok(Outcome::Verified) => report.verified += 1,
+                Ok(Outcome::Cached(stamp)) => report.cached.push(stamp),
                 Ok(Outcome::Uploaded) => report.uploaded.push(key),
                 Ok(Outcome::Matched) => report.matched.push(key),
                 Err(StorageError::Integrity | StorageError::Key) => report.conflicts.push(key),
@@ -176,8 +187,8 @@ impl<'a> HistorySync<'a> {
                 .finalize(),
         );
         let mark = format!("live/.verified/{stamp}");
-        if self.local.metadata(&mark).await?.is_some() {
-            return Ok(Outcome::Verified);
+        if let Some(stamp) = cached(self.local, &mark, key).await? {
+            return Ok(Outcome::Cached(stamp));
         }
         let remote_manifest = journal_catalog::read_manifest(self.remote, key).await?;
         if remote_manifest
@@ -200,7 +211,7 @@ impl<'a> HistorySync<'a> {
         if journal_catalog::read_manifest(self.remote, key).await? != Some(manifest) {
             return Err(StorageError::Integrity);
         }
-        self.local.create(&mark, Vec::new()).await?;
+        save_stamp(self.local, &mark, key).await?;
         Ok(if created {
             Outcome::Uploaded
         } else {
@@ -209,9 +220,7 @@ impl<'a> HistorySync<'a> {
     }
 
     async fn copy(&self, key: &str, name: &str, size: u64) -> Result<Outcome, StorageError> {
-        let raw = self
-            .local
-            .read(name)
+        let raw = read_data(self.local, name, MAX_MANIFEST_BYTES)
             .await?
             .ok_or(StorageError::Integrity)?;
         let manifest = Manifest::parse(&raw, key, size)?;
@@ -224,11 +233,13 @@ impl<'a> HistorySync<'a> {
                 .finalize(),
         );
         let mark = format!("live/.verified/{stamp}");
-        if self.local.metadata(&mark).await?.is_some() {
-            return Ok(Outcome::Verified);
+        if let Some(stamp) = cached(self.local, &mark, key).await? {
+            return Ok(Outcome::Cached(stamp));
         }
 
-        let data = self.local.read(key).await?.ok_or(StorageError::Integrity)?;
+        let data = read_data(self.local, key, size)
+            .await?
+            .ok_or(StorageError::Integrity)?;
         let check = manifest.clone();
         let data = tokio::task::spawn_blocking(move || {
             decode_segment(check, &data).map_err(|_| StorageError::Integrity)?;
@@ -237,7 +248,7 @@ impl<'a> HistorySync<'a> {
         .await
         .map_err(std::io::Error::other)??;
 
-        let published = self.remote.read(name).await?;
+        let published = read_data(self.remote, name, MAX_MANIFEST_BYTES).await?;
         if let Some(raw) = &published
             && Manifest::parse(raw, key, size)? != manifest
         {
@@ -249,24 +260,20 @@ impl<'a> HistorySync<'a> {
             None => self.remote.create(key, data).await?,
         };
         // ETag не гарантирует SHA-256 всего объекта. Проверяем байты до публикации.
-        let copy = self
-            .remote
-            .read(key)
+        let copy = read_data(self.remote, key, size)
             .await?
             .ok_or(StorageError::Unavailable)?;
         manifest.verify(&copy)?;
         if published.is_none() {
             self.remote.create(name, canonical).await?;
         }
-        let confirmed = self
-            .remote
-            .read(name)
+        let confirmed = read_data(self.remote, name, MAX_MANIFEST_BYTES)
             .await?
             .ok_or(StorageError::Unavailable)?;
         if Manifest::parse(&confirmed, key, size)? != manifest {
             return Err(StorageError::Integrity);
         }
-        self.local.create(&mark, Vec::new()).await?;
+        save_stamp(self.local, &mark, key).await?;
         Ok(if created {
             Outcome::Uploaded
         } else {
@@ -340,8 +347,12 @@ pub(crate) async fn audit(
             let mut first = None;
             let mut raw_range = None;
             for store in &stores {
-                let raw = store.read(&name).await?.ok_or(StorageError::Integrity)?;
-                let data = store.read(&key).await?.ok_or(StorageError::Integrity)?;
+                let raw = read_data(*store, &name, MAX_MANIFEST_BYTES)
+                    .await?
+                    .ok_or(StorageError::Integrity)?;
+                let data = read_data(*store, &key, SEGMENT_RESERVATION)
+                    .await?
+                    .ok_or(StorageError::Integrity)?;
                 let manifest = Manifest::parse(&raw, &key, data.len() as u64)?;
                 if first.as_ref().is_some_and(|m| m != &manifest) {
                     return Err(StorageError::Integrity);
@@ -446,6 +457,47 @@ fn segment_keys(names: &[String]) -> std::collections::BTreeSet<String> {
             }
         })
         .collect()
+}
+
+async fn cached(
+    local: &dyn HistoryStorage,
+    mark: &str,
+    key: &str,
+) -> Result<Option<CachedVerification>, StorageError> {
+    let Some(meta) = local.metadata(mark).await? else {
+        return Ok(None);
+    };
+    // Старые пустые отметки не содержат даты проверки.
+    if meta.size == 0 {
+        return Ok(Some(CachedVerification {
+            key: key.into(),
+            verified_at: None,
+        }));
+    }
+    if meta.size > 4096 {
+        return Err(StorageError::Integrity);
+    }
+    let bytes = local.read(mark).await?.ok_or(StorageError::Unavailable)?;
+    let stamp: CachedVerification =
+        serde_json::from_slice(&bytes).map_err(|_| StorageError::Integrity)?;
+    if stamp.key != key || stamp.verified_at.is_none() {
+        return Err(StorageError::Integrity);
+    }
+    Ok(Some(stamp))
+}
+
+async fn save_stamp(local: &dyn HistoryStorage, mark: &str, key: &str) -> Result<(), StorageError> {
+    let stamp = CachedVerification {
+        key: key.into(),
+        verified_at: Some(OffsetDateTime::now_utc()),
+    };
+    local
+        .create(
+            mark,
+            serde_json::to_vec(&stamp).map_err(|_| StorageError::Integrity)?,
+        )
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

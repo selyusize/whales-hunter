@@ -517,3 +517,147 @@ fn duplicate_book_update_is_ignored_by_ingest() -> Result<(), Box<dyn std::error
     assert!(duplicate.book_usable);
     Ok(())
 }
+
+#[test]
+fn ticker_snapshot_resets_missing_context_but_delta_keeps_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    use whales::{FeedInput, MarketData, TickerUpdate, UpdateKind};
+    for kind in [UpdateKind::Delta, UpdateKind::Snapshot] {
+        let listener = research_listener();
+        let base = std::time::Instant::now();
+        let session = uuid::Uuid::nil();
+        let full = TickerUpdate {
+            update_kind: UpdateKind::Snapshot,
+            mark_price: Some(d(101)),
+            index_price: Some(d(100)),
+            funding_rate: None,
+            open_interest: Some(d(100)),
+            single_open_interest: None,
+        };
+        let mut seq = 0;
+        let mut send = |now, data| {
+            seq += 1;
+            listener.listen(market_event(session, seq, now, data, base))
+        };
+        send(1000, MarketData::Ticker(full.clone()))?;
+        send(60_500, MarketData::Trade(trade(1, Side::Buy, 100, 60_500)))?;
+        send(61_100, MarketData::Trade(trade(2, Side::Buy, 102, 61_100)))?;
+        send(
+            61_500,
+            MarketData::Ticker(TickerUpdate {
+                open_interest: Some(d(120)),
+                ..full.clone()
+            }),
+        )?;
+        // Обе версии пришли в одну миллисекунду. Порядок задаётся входным потоком.
+        send(
+            61_500,
+            MarketData::Ticker(TickerUpdate {
+                update_kind: kind,
+                mark_price: Some(d(102)),
+                index_price: None,
+                open_interest: None,
+                ..full.clone()
+            }),
+        )?;
+        let result = listener.listen(FeedInput::Tick {
+            key: key(),
+            session_id: session,
+            at: base + std::time::Duration::from_millis(62_750),
+        })?;
+        let ctx = &result
+            .research_observations
+            .first()
+            .ok_or("нет наблюдения")?
+            .context;
+        assert_eq!(ctx.basis_bps, (kind == UpdateKind::Delta).then_some(d(200)));
+        assert_eq!(ctx.oi_change, (kind == UpdateKind::Delta).then_some(d(20)));
+        send(63_100, MarketData::Trade(trade(3, Side::Buy, 102, 63_100)))?;
+        send(
+            63_200,
+            MarketData::Ticker(TickerUpdate {
+                update_kind: UpdateKind::Delta,
+                mark_price: None,
+                open_interest: Some(d(130)),
+                ..full.clone()
+            }),
+        )?;
+        let next = listener.listen(FeedInput::Tick {
+            key: key(),
+            session_id: session,
+            at: base + std::time::Duration::from_millis(64_750),
+        })?;
+        let ctx = &next
+            .research_observations
+            .first()
+            .ok_or("нет второго наблюдения")?
+            .context;
+        assert_eq!(ctx.basis_bps, Some(d(200)));
+        assert_eq!(ctx.oi_change, Some(d(30)));
+    }
+    Ok(())
+}
+
+#[test]
+fn bybit_publication_time_cannot_replace_engine_time() -> Result<(), Box<dyn std::error::Error>> {
+    for engine in [None, Some(1200)] {
+        let session = uuid::Uuid::nil();
+        let base = std::time::Instant::now();
+        let listener = research_listener();
+        let mut last = book_event(book(100, 13, 102, 7, 10), 4, 1200);
+        if let whales::MarketData::Book(update) = &mut last {
+            update.engine_time_ms = engine;
+        }
+        for (seq, now, data) in [
+            (
+                1,
+                500,
+                whales::MarketData::Trade(trade(1, Side::Buy, 100, 500)),
+            ),
+            (2, 900, book_event(book(100, 10, 102, 9, 10), 2, 900)),
+            (
+                3,
+                1100,
+                whales::MarketData::Trade(trade(2, Side::Buy, 102, 1100)),
+            ),
+            (4, 1250, last),
+        ] {
+            listener.listen(market_event(session, seq, now, data, base))?;
+        }
+        let result = listener.listen(whales::FeedInput::Tick {
+            key: key(),
+            session_id: session,
+            at: base + std::time::Duration::from_millis(2750),
+        })?;
+        let obs = result
+            .research_observations
+            .first()
+            .ok_or("нет наблюдения")?;
+        assert_eq!(obs.signals.len(), 2);
+        let assessment = obs.impact.as_ref().ok_or("нет оценки")?;
+        let json = serde_json::to_value(assessment)?;
+        assert_eq!(assessment.impact.is_some(), engine.is_some());
+        assert_eq!(result.detectors.impact_eligible, engine.is_some());
+        if engine.is_some() {
+            assert_eq!(json["timing"]["source"], "bybit_cts");
+            assert_eq!(json["timing"]["resolution_ms"], 1);
+        } else {
+            assert_eq!(json["missing"], "missing_engine_time");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_book_times_do_not_imply_a_trade_interval() -> Result<(), Box<dyn std::error::Error>> {
+    let mut books = BookHistory::new(key(), Some(d(1)));
+    books.record(900, 950, book(100, 10, 102, 9, 10))?;
+    books.record(1100, 1200, book(100, 13, 102, 7, 10))?;
+    books.record(1100, 1201, book(100, 13, 102, 5, 10))?;
+    let result = impact_assessment(&window(vec![trade(1, Side::Buy, 102, 1100)])?, &books);
+    assert_eq!(
+        serde_json::to_value(result)?["missing"],
+        "ambiguous_book_time"
+    );
+    Ok(())
+}

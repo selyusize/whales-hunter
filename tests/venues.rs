@@ -440,3 +440,72 @@ fn gap_cannot_create_common_coverage() -> Result {
     assert!(report.get("coverage").is_none());
     Ok(())
 }
+
+#[test]
+fn coverage_starts_and_ends_on_each_instrument() -> Result {
+    let bybit = |symbol: &str, id: usize| {
+        let mut row = fixture(Venue::Bybit);
+        row["topic"] = json!(format!("publicTrade.{symbol}"));
+        row["data"][0]["s"] = json!(symbol);
+        row["data"][0]["i"] = json!(id.to_string());
+        row
+    };
+    let mut binance = fixture(Venue::Binance);
+    binance["a"] = json!(43);
+    let mut hl = fixture(Venue::Hyperliquid);
+    hl["data"][0]["tid"] = json!(43);
+    for last in ["BTCUSDT", "ETHUSDT"] {
+        let report = run(&[
+            (
+                Venue::Bybit,
+                "shutdown",
+                vec![bybit("BTCUSDT", 1), bybit("ETHUSDT", 2), bybit(last, 3)],
+            ),
+            (
+                Venue::Binance,
+                "shutdown",
+                vec![
+                    fixture(Venue::Binance),
+                    fixture(Venue::Binance),
+                    binance.clone(),
+                ],
+            ),
+            (
+                Venue::Coinbase,
+                "shutdown",
+                vec![
+                    fixture(Venue::Coinbase),
+                    fixture(Venue::Coinbase),
+                    json!({"type":"heartbeat","product_id":"BTC-USD","sequence":990,"last_trade_id":42,"time":"2026-12-20T00:00:01Z"}),
+                ],
+            ),
+            (
+                Venue::Hyperliquid,
+                "shutdown",
+                vec![
+                    fixture(Venue::Hyperliquid),
+                    fixture(Venue::Hyperliquid),
+                    hl.clone(),
+                ],
+            ),
+        ])?;
+        if last == "ETHUSDT" {
+            assert!(report.get("coverage").is_none());
+        } else {
+            let coverage = &report["coverage"];
+            assert_eq!(coverage["seconds"], 1);
+            let eth = coverage["streams"]
+                .as_array()
+                .ok_or("streams")?
+                .iter()
+                .find(|row| row["symbol"] == "ETHUSDT")
+                .ok_or("ETHUSDT")?;
+            assert_eq!(eth["trades"], 1);
+            assert_eq!(eth["first_received_at"], "1970-01-01T00:00:01Z");
+            assert_eq!(eth["last_received_at"], eth["first_received_at"]);
+            assert_eq!(eth["provider_id"], "bybit");
+            assert_eq!(eth["market"], "linear_perpetual");
+        }
+    }
+    Ok(())
+}

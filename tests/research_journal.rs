@@ -469,3 +469,17 @@ fn rotation_keeps_the_total_budget_and_never_splits_a_line()
     assert!(replay_research(path).is_err());
     Ok(())
 }
+
+#[test]
+fn legacy_journal_verifies_original_impact_digest() -> Result<(), Box<dyn std::error::Error>> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/control-v2.ndjson");
+    let report = replay_research(path)?;
+    let result = serde_json::to_value(report)?;
+    assert_eq!(result["observations"][0]["impact"]["impact"]["ofi"], "5");
+    assert_eq!(
+        result["observations"][0]["impact"]["timing"]["source"],
+        "bybit_cts"
+    );
+    Ok(())
+}

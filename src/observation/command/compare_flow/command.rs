@@ -32,6 +32,8 @@ pub struct Series {
     pub raw_signals: usize,
     pub repeated_signals: usize,
     pub late_window_rows: usize,
+    pub late_duplicate_rows: usize,
+    pub late_rejected_rows: usize,
     pub distinct_late_trades: usize,
     pub episodes: Vec<Episode>,
 }

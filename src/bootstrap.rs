@@ -354,6 +354,7 @@ pub fn replay_research_with_archives(
     };
     use infrastructure::journal::format;
     let mut listener = None;
+    let mut legacy = false;
     let origin = std::time::Instant::now();
     let mut observations = Vec::new();
     let mut transitions = Vec::new();
@@ -398,6 +399,7 @@ pub fn replay_research_with_archives(
         infrastructure::archive::journal_catalog::replay(&path, |entry| {
             let record = match entry {
                 format::Entry::Header(header) => {
+                    legacy = header.engine == format::LEGACY_ENGINE;
                     let profiles = profile_map(header.profiles)?;
                     listener = Some(crate::IngestListener::new(Arc::new(
                         crate::IngestHandler::new(profiles),
@@ -424,7 +426,20 @@ pub fn replay_research_with_archives(
                 raw_verified = raw_verified.checked_add(1).ok_or(Error::Integrity)?;
             }
             let result = listener.listen(record.input.restore(origin)?)?;
-            if format::digest(&result)? != record.result_sha256 {
+            let digest = if legacy && !result.research_observations.is_empty() {
+                // Проверяем прежнюю форму результата. Изменившиеся расчёты
+                // по-прежнему дают ошибку, повтор не подменяет исходное решение.
+                let mut original = result.clone();
+                for row in &mut original.research_observations {
+                    if let Some(assessment) = &mut row.impact {
+                        assessment.timing = None;
+                    }
+                }
+                format::digest(&original)?
+            } else {
+                format::digest(&result)?
+            };
+            if digest != record.result_sha256 {
                 return Err(Error::Archive(format!(
                     "Результат replay отличается на записи {}",
                     record.sequence
@@ -568,6 +583,7 @@ async fn upload(history: &History) -> Result<SyncReport, Error> {
         free_bytes,
         uploaded = report.uploaded.len(),
         matched = report.matched.len(),
+        cached = report.cached.len(),
         conflicts = report.conflicts.len(),
         gaps = report.gaps.len(),
         open_journals = report.open_journals.len(),
@@ -598,6 +614,21 @@ pub async fn audit_history() -> Result<SyncReport, Error> {
 
 pub async fn list_history() -> Result<Vec<String>, Error> {
     Ok(storage(config::load()?.storage)?.list().await?)
+}
+
+pub async fn export_replay(mut input: crate::ReplayInput, history: bool) -> Result<(), Error> {
+    let source = if history {
+        let mut keys = std::collections::HashSet::new();
+        input.segments.retain(|key| keys.insert(key.clone()));
+        ArchiveReplay(Some(storage(config::load()?.storage)?))
+    } else {
+        ArchiveReplay(None)
+    };
+    tokio::task::spawn_blocking(move || {
+        let handler = crate::observation::command::replay::handler::Handler::new(&source);
+        crate::cli::replay::ndjson(input, &handler)
+    })
+    .await?
 }
 
 pub async fn replay_history(mut input: crate::ReplayInput) -> Result<crate::ReplayReport, Error> {
