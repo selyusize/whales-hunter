@@ -144,6 +144,7 @@ pub struct Declaration {
     pub(crate) id: String,
     pub(crate) owner: String,
     pub(crate) revision: u64,
+    pub(crate) applied_revision: Option<u64>,
     pub(crate) spec: Spec,
 }
 
@@ -179,6 +180,7 @@ impl Declaration {
             id: id.into(),
             owner: principal.id.clone(),
             revision: current + 1,
+            applied_revision: previous.and_then(|p| p.applied_revision),
             spec,
         })
     }
@@ -188,5 +190,44 @@ impl Declaration {
             return Err(SubscriptionError::Forbidden);
         }
         principal.authorize(&self.spec)
+    }
+}
+
+pub(crate) struct StoredDeclaration {
+    pub id: String,
+    pub owner: String,
+    pub revision: u64,
+    pub applied_revision: Option<u64>,
+    pub spec: Spec,
+}
+
+impl TryFrom<StoredDeclaration> for Declaration {
+    type Error = SubscriptionError;
+
+    fn try_from(value: StoredDeclaration) -> Result<Self, Self::Error> {
+        if !topic_token(&value.id)
+            || !topic_token(&value.owner)
+            || !(1..=MAX_REVISION).contains(&value.revision)
+            || value
+                .applied_revision
+                .is_some_and(|applied| applied == 0 || applied > value.revision)
+        {
+            return Err(SubscriptionError::Corrupt("identity/revision".into()));
+        }
+        let normalized = value
+            .spec
+            .clone()
+            .normalized()
+            .map_err(|e| SubscriptionError::Corrupt(e.to_string()))?;
+        if normalized != value.spec {
+            return Err(SubscriptionError::Corrupt("spec not normalized".into()));
+        }
+        Ok(Self {
+            id: value.id,
+            owner: value.owner,
+            revision: value.revision,
+            applied_revision: value.applied_revision,
+            spec: value.spec,
+        })
     }
 }

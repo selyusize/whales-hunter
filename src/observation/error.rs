@@ -38,6 +38,8 @@ pub enum SubscriptionError {
     NotFound,
     #[error("Конфликт ревизий")]
     Conflict,
+    #[error("Повреждённая декларация: {0}")]
+    Corrupt(String),
     #[error("Хранилище подписок недоступно: {0}")]
     Unavailable(String),
 }

@@ -130,7 +130,9 @@ pub mod delivery {
 }
 
 pub mod subscriptions {
-    pub use crate::infrastructure::persistence::observation::subscription_repository::MemoryRepository;
+    pub use crate::infrastructure::persistence::observation::subscription_repository::{
+        MemoryRepository, PostgresSubscriptionRepository,
+    };
     pub use crate::observation::{
         command::set_subscription::{command::Command, handler::Handler as SetHandler},
         entity::subscription::{

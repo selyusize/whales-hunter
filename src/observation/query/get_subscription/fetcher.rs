@@ -16,7 +16,11 @@ impl<'a, R: Repository> Fetcher<'a, R> {
     }
 
     pub async fn fetch(&self, query: Query) -> Result<SubscriptionDto, SubscriptionError> {
-        if !topic_token(&query.id) || query.revision == Some(0) {
+        if !topic_token(&query.id)
+            || query
+                .revision
+                .is_some_and(|r| r == 0 || i64::try_from(r).is_err())
+        {
             return Err(SubscriptionError::Invalid("id/revision"));
         }
         let current = self

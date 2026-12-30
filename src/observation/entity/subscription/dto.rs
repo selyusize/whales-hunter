@@ -20,25 +20,31 @@ pub struct InstrumentStatus {
 
 impl From<Declaration> for SubscriptionDto {
     fn from(value: Declaration) -> Self {
+        let applied = value.applied_revision == Some(value.revision);
         let instruments = value
             .spec
             .symbols
             .iter()
             .map(|symbol| InstrumentStatus {
                 symbol: symbol.clone(),
-                state: if value.spec.enabled {
-                    "pending_application"
-                } else {
-                    "desired_disabled"
+                state: match (applied, value.spec.enabled) {
+                    (true, true) => "unknown",
+                    (true, false) => "disabled",
+                    (false, true) => "pending_application",
+                    (false, false) => "desired_disabled",
                 },
                 last_successful_frame: None,
-                reason: Some("revision_not_applied"),
+                reason: match (applied, value.spec.enabled) {
+                    (true, true) => Some("instrument_state_unavailable"),
+                    (true, false) => None,
+                    _ => Some("revision_not_applied"),
+                },
             })
             .collect();
         Self {
             id: value.id,
             desired_revision: value.revision,
-            applied_revision: None,
+            applied_revision: value.applied_revision,
             spec: value.spec,
             instruments,
         }
