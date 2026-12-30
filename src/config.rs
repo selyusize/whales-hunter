@@ -34,6 +34,8 @@ pub struct RecorderConfig {
     pub shutdown: watch::Receiver<bool>,
     pub ready: Arc<AtomicBool>,
     pub budget: u64,
+    pub(crate) connected: Arc<AtomicBool>,
+    pub(crate) recorded: Arc<AtomicBool>,
     pub(crate) archive_gate: Arc<Mutex<()>>,
 }
 
@@ -54,6 +56,8 @@ impl RecorderConfig {
             shutdown,
             ready: Arc::new(AtomicBool::new(false)),
             budget: 150_000_000_000,
+            connected: Arc::new(AtomicBool::new(false)),
+            recorded: Arc::new(AtomicBool::new(false)),
             archive_gate: Arc::new(Mutex::new(())),
         }
     }

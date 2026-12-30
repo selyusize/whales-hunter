@@ -10,7 +10,13 @@ use serde_json::Value;
 use std::{sync::Arc, time::Instant};
 use uuid::Uuid;
 
-pub(super) type Sink = Arc<dyn Fn(FeedInput) -> Result<Option<String>, Error> + Send + Sync>;
+pub(crate) enum RecoveryRequest {
+    Book(String),
+    Trades(String),
+}
+
+pub(super) type Sink =
+    Arc<dyn Fn(FeedInput) -> Result<Option<RecoveryRequest>, Error> + Send + Sync>;
 
 pub(super) fn keys(venue: Venue) -> [InstrumentKey; 2] {
     let (venue, market, symbols) = match venue {
@@ -91,7 +97,7 @@ pub(super) fn ingest(
     channel: &str,
     value: &Value,
     at: Instant,
-) -> Result<Vec<String>, Error> {
+) -> Result<Vec<RecoveryRequest>, Error> {
     let mut recoveries = Vec::new();
     let decode = match frame.venue {
         Venue::Bybit => bybit::decode::decode,
@@ -164,7 +170,7 @@ pub(super) fn tick(
     venue: Venue,
     session_id: Uuid,
     at: Instant,
-) -> Result<Vec<String>, Error> {
+) -> Result<Vec<RecoveryRequest>, Error> {
     let mut recoveries = Vec::new();
     for key in keys(venue) {
         if let Some(symbol) = sink(FeedInput::Tick {

@@ -1,4 +1,4 @@
-use super::command::{Command, IngestResult};
+use super::command::{Command, DetectorReadiness, IngestResult};
 use crate::{
     Error,
     observation::{
@@ -119,7 +119,9 @@ impl Handler {
             ) {
                 ignored = true;
             } else {
+                let explicit = matches!(command.input, FeedInput::Begin { .. });
                 state.begin(session_id);
+                state.trade_warmup_required = explicit;
             }
         }
         if !ignored {
@@ -136,6 +138,17 @@ impl Handler {
                 }
                 FeedInput::Tick { at, .. } => {
                     let expired = state.expire(key.venue, at);
+                    if state.transport_ready
+                        && state.trades_quality == Quality::WarmingUp
+                        && state.trade_warmup_required
+                        && state.trade_warmup_trades >= 2
+                        && state.trade_warmup_since.is_some_and(|start| {
+                            at.saturating_duration_since(start) >= std::time::Duration::from_secs(1)
+                        })
+                    {
+                        state.trades_quality = Quality::Ready;
+                        state.trade_warmup_required = false;
+                    }
                     if !expired.is_empty() {
                         reason = Some(format!("Нет свежих данных: {expired:?}"));
                     }
@@ -273,7 +286,18 @@ impl Handler {
                                     state.trades_quality,
                                     Quality::Degraded | Quality::Recovering | Quality::Stale
                                 ) {
-                                    state.trades_quality = Quality::Ready;
+                                    if state.trade_warmup_required {
+                                        if state.transport_ready
+                                            && let Some(at) = observed_at
+                                            && state.subscribed_at.is_some_and(|ack| at >= ack)
+                                        {
+                                            state.trade_warmup_since.get_or_insert(at);
+                                            state.trade_warmup_trades =
+                                                state.trade_warmup_trades.saturating_add(1);
+                                        }
+                                    } else {
+                                        state.trades_quality = Quality::Ready;
+                                    }
                                 }
                             }
                         }
@@ -335,6 +359,12 @@ impl Handler {
             && (was_book_ready || is_tick)
             && matches!(
                 state.book_quality,
+                Quality::Degraded | Quality::Recovering | Quality::Stale
+            );
+        let request_trade_reconnect = !ignored
+            && state.transport_ready
+            && matches!(
+                state.trades_quality,
                 Quality::Degraded | Quality::Recovering | Quality::Stale
             );
         let mut research_observations = Vec::new();
@@ -446,6 +476,24 @@ impl Handler {
                 }
             }
         }
+        let mut detectors = DetectorReadiness::default();
+        if let Some(research) = &state.research {
+            detectors.profile_configured = true;
+            if flow_usable
+                && research
+                    .last_received_ms
+                    .is_some_and(|now| research.eligible(now))
+            {
+                let positive = |value: Option<rust_decimal::Decimal>| {
+                    value.is_some_and(|value| value > rust_decimal::Decimal::ZERO)
+                };
+                detectors.single_eligible = positive(research.config.flow.single);
+                detectors.net_eligible = positive(research.config.flow.net);
+                detectors.impact_eligible = detectors.net_eligible
+                    && state.book_quality == Quality::Ready
+                    && research.config.tick_size.is_some();
+            }
+        }
         Ok(IngestResult {
             key,
             session_id: state.session_id,
@@ -462,6 +510,8 @@ impl Handler {
             flow_usable,
             book_usable: flow_usable && state.book_quality == Quality::Ready,
             request_book_recovery,
+            request_trade_reconnect,
+            detectors,
             reason,
             research_observations,
             research_late_trade,

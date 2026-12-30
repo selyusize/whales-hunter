@@ -347,6 +347,8 @@ async fn reconnect_requires_fresh_snapshot_on_recorded_frames()
     let mut new_trade: Value = serde_json::from_str(include_str!("fixtures/bybit-trade.json"))?;
     new_trade["data"][0]["i"] = json!("new-trade");
     second.send(Message::text(new_trade.to_string())).await?;
+    new_trade["data"][0]["i"] = json!("second-new-trade");
+    second.send(Message::text(new_trade.to_string())).await?;
     let mut book: Value = serde_json::from_str(include_str!("fixtures/book.json"))?;
     book["type"] = json!("delta");
     book["data"]["u"] = json!(2);
@@ -356,7 +358,7 @@ async fn reconnect_requires_fresh_snapshot_on_recorded_frames()
         loop {
             let state = listener.listen(event("BTCUSDT", old, 999, MarketData::Book(delta(99))))?;
             if state.ignored && state.transport_ready && state.book_quality == Quality::Recovering {
-                assert!(state.flow_usable && !state.book_usable && state.book.is_none());
+                assert!(!state.book_usable && state.book.is_none());
                 break Ok::<_, whales::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -474,6 +476,7 @@ fn trade_silence_blocks_flow_and_liquidation_silence_is_not_a_gap()
         at: now + Duration::from_secs(31),
     })?;
     assert_eq!(state.trades_quality, Quality::Stale);
+    assert!(state.request_trade_reconnect);
     assert_eq!(state.book_quality, Quality::Ready);
     assert_ne!(state.liquidation_quality, Quality::Stale);
     assert!(!state.flow_usable && !state.book_usable);
@@ -838,5 +841,199 @@ fn coinbase_heartbeat_detects_unreconciled_matches_per_symbol()
         MarketData::Heartbeat { last_trade_id: 1 },
     ))?;
     assert!(unaffected.flow_usable && unaffected.book_usable);
+    Ok(())
+}
+
+#[test]
+fn reconnect_after_trade_gap_requires_ack_and_warmup() -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+    let listener = listener();
+    let now = Instant::now();
+    let old = Uuid::new_v4();
+    let new = Uuid::new_v4();
+    let key = key("BTCUSDT");
+    listener.listen(FeedInput::Begin {
+        key: key.clone(),
+        session_id: old,
+    })?;
+    listener.listen(FeedInput::SubscribedAt {
+        key: key.clone(),
+        session_id: old,
+        at: now,
+    })?;
+    listener.listen(timed(event("BTCUSDT", old, 1, trade()), now))?;
+    listener.listen(FeedInput::Gap {
+        key: key.clone(),
+        session_id: old,
+        channel: SourceChannel::Trades,
+    })?;
+    listener.listen(FeedInput::Begin {
+        key: key.clone(),
+        session_id: new,
+    })?;
+    let MarketData::Trade(mut fresh) = trade() else {
+        return Err("нет сделки".into());
+    };
+    fresh.id = "2".into();
+    listener.listen(timed(
+        event("BTCUSDT", new, 1, MarketData::Trade(fresh.clone())),
+        now + Duration::from_secs(1),
+    ))?;
+    let ack = listener.listen(FeedInput::SubscribedAt {
+        key: key.clone(),
+        session_id: new,
+        at: now + Duration::from_secs(2),
+    })?;
+    assert!(
+        !ack.flow_usable,
+        "pre-ACK trades cannot establish continuity"
+    );
+    fresh.id = "3".into();
+    let first = listener.listen(timed(
+        event("BTCUSDT", new, 2, MarketData::Trade(fresh.clone())),
+        now + Duration::from_secs(3),
+    ))?;
+    assert_eq!(first.trades_quality, Quality::WarmingUp);
+    assert!(!first.flow_usable);
+    let warm = listener.listen(FeedInput::Tick {
+        key: key.clone(),
+        session_id: new,
+        at: now + Duration::from_millis(3999),
+    })?;
+    assert!(!warm.flow_usable);
+    let one = listener.listen(FeedInput::Tick {
+        key: key.clone(),
+        session_id: new,
+        at: now + Duration::from_secs(4),
+    })?;
+    assert!(
+        !one.flow_usable,
+        "one trade and timer do not establish readiness"
+    );
+    let repeated = listener.listen(timed(
+        event("BTCUSDT", new, 3, MarketData::Trade(fresh.clone())),
+        now + Duration::from_millis(4100),
+    ))?;
+    assert!(repeated.ignored && !repeated.flow_usable);
+    fresh.id = "4".into();
+    listener.listen(timed(
+        event("BTCUSDT", new, 4, MarketData::Trade(fresh)),
+        now + Duration::from_millis(4200),
+    ))?;
+    let ready = listener.listen(FeedInput::Tick {
+        key,
+        session_id: new,
+        at: now + Duration::from_secs(5),
+    })?;
+    assert!(ready.flow_usable);
+    assert!(!ready.book_usable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn silent_trade_channel_reconnects_with_live_neighbor()
+-> Result<(), Box<dyn std::error::Error>> {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::{sync::atomic::Ordering, time::Duration};
+    use tokio::{net::TcpListener, sync::watch, time::timeout};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let dir = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let (stop, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Binance,
+        format!("ws://{}", server.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let ready = config.ready.clone();
+    let ingest = Arc::new(listener());
+    let task = tokio::spawn(record_with_listener(config, ingest.clone()));
+    let mut first = accept_async(server.accept().await?.0).await?;
+    first.next().await.ok_or("нет подписки")??;
+    let ack = r#"{"id":1,"result":null}"#;
+    first.send(Message::text(ack)).await?;
+    let trade_json = include_str!("fixtures/binance-aggregate.json");
+    first.send(Message::text(trade_json)).await?;
+    let mut neighbor: Value = serde_json::from_str(trade_json)?;
+    neighbor["s"] = json!("ETHUSDT");
+    let mut ids = 100;
+    timeout(Duration::from_secs(36), async {
+        loop {
+            tokio::select! {
+                msg=first.next()=> {
+                    assert!(matches!(msg, Some(Ok(Message::Close(_))) | None));
+                    break Ok::<_, Box<dyn std::error::Error>>(());
+                }
+                _=tokio::time::sleep(Duration::from_millis(200))=>{
+                    ids+=1;
+                    neighbor["a"]=json!(ids);
+                    neighbor["f"]=json!(ids*4);
+                    neighbor["l"]=json!(ids*4+3);
+                    first.send(Message::text(neighbor.to_string())).await?;
+                    assert!(ready.load(Ordering::Acquire));
+                }
+            }
+        }
+    })
+    .await??;
+    let mut second =
+        accept_async(timeout(Duration::from_secs(5), server.accept()).await??.0).await?;
+    second.next().await.ok_or("нет новой подписки")??;
+    let path = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "zst"))
+        .ok_or("нет закрытого сегмента")?;
+    let frames = whales::read_segment(&path)?;
+    assert!(frames.len() > 100);
+    let old = frames[0].session_id;
+    let manifest: Value = serde_json::from_slice(&std::fs::read(path.with_extension("json"))?)?;
+    assert_eq!(manifest["end"], "trades_recovery");
+    second.send(Message::text(ack)).await?;
+    let mut fresh: Value = serde_json::from_str(trade_json)?;
+    fresh["a"] = json!(999);
+    second.send(Message::text(fresh.to_string())).await?;
+    let mut old_event = event("BTCUSDT", old, 999, trade());
+    if let FeedInput::Event(ref mut event) = old_event {
+        event.venue = whales::MarketVenue::Binance;
+        event.provider_id = whales::MarketVenue::Binance;
+    }
+    let first_state = timeout(Duration::from_secs(2), async {
+        loop {
+            let state = ingest.listen(match &old_event {
+                FeedInput::Event(event) => FeedInput::Event(event.clone()),
+                _ => unreachable!(),
+            })?;
+            if state.transport_ready && state.ignored {
+                break Ok::<_, whales::Error>(state);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert!(!first_state.flow_usable);
+    fresh["a"] = json!(1000);
+    fresh["f"] = json!(4000);
+    fresh["l"] = json!(4003);
+    second.send(Message::text(fresh.to_string())).await?;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let state = ingest.listen(match &old_event {
+                FeedInput::Event(event) => FeedInput::Event(event.clone()),
+                _ => unreachable!(),
+            })?;
+            if state.flow_usable {
+                assert_ne!(state.session_id, old);
+                break Ok::<_, whales::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    stop.send(true)?;
+    task.await??;
     Ok(())
 }

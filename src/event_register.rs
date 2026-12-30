@@ -1,9 +1,15 @@
+use crate::InstrumentKey;
 use crate::{
     Error, FeedInput, IngestResult, RecorderConfig,
     infrastructure::{journal::writer::JournalWriter, stream},
-    listener::observation::receive_frame::handler::Listener,
+    listener::observation::receive_frame::{handler::Listener, status::SourceStatus},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+pub(crate) type SourceStatuses = Arc<Mutex<HashMap<InstrumentKey, SourceStatus>>>;
 
 pub fn journal_input(
     journal: &mut JournalWriter,
@@ -23,13 +29,14 @@ pub fn journal_input(
 }
 
 pub async fn record(config: RecorderConfig, listener: Arc<Listener>) -> Result<(), Error> {
-    record_with_journal(config, listener, None).await
+    record_with_journal(config, listener, None, None).await
 }
 
 pub async fn record_with_journal(
     config: RecorderConfig,
     listener: Arc<Listener>,
     journal: Option<Arc<Mutex<JournalWriter>>>,
+    source_status: Option<SourceStatuses>,
 ) -> Result<(), Error> {
     let sink = Arc::new(move |input| {
         let result = if let Some(journal) = &journal {
@@ -41,6 +48,13 @@ pub async fn record_with_journal(
         } else {
             listener.listen(input)?
         };
+        if let Some(statuses) = &source_status {
+            let status = SourceStatus::from(&result);
+            statuses
+                .lock()
+                .map_err(|_| Error::Integrity)?
+                .insert(status.key.clone(), status);
+        }
         if result.changed {
             tracing::info!(
                 venue=?result.key.venue, market=?result.key.market, symbol=%result.key.symbol,
@@ -57,7 +71,13 @@ pub async fn record_with_journal(
         if result.research_late_trade {
             tracing::info!(venue=?result.key.venue, symbol=%result.key.symbol, "Поздняя сделка сохранена в исходном архиве");
         }
-        Ok(result.request_book_recovery.then_some(result.key.symbol))
+        Ok(if result.request_trade_reconnect {
+            Some(stream::feed::RecoveryRequest::Trades(result.key.symbol))
+        } else {
+            result
+                .request_book_recovery
+                .then_some(stream::feed::RecoveryRequest::Book(result.key.symbol))
+        })
     });
     stream::run_with_sink(config, Some(sink)).await
 }

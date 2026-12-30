@@ -7,8 +7,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: u32 = 1;
-pub const ENGINE: &str = "whales-research-v1";
+pub const VERSION: u32 = 2;
+pub const ENGINE: &str = "whales-research-v2";
 pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_LINE: u64 = 2 * 1024 * 1024;
 pub const MAX_RECORDS: u64 = 2_000_000;

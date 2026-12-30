@@ -82,6 +82,9 @@ pub(crate) struct InstrumentState {
     pub book_quality: Quality,
     pub book_recovery: bool,
     pub trades_quality: Quality,
+    pub trade_warmup_required: bool,
+    pub trade_warmup_since: Option<Instant>,
+    pub trade_warmup_trades: u8,
     pub ticker_quality: Quality,
     pub liquidation_quality: Quality,
     pub heartbeat_quality: Quality,
@@ -108,6 +111,9 @@ impl InstrumentState {
             book_quality: Quality::Connecting,
             book_recovery: false,
             trades_quality: Quality::Connecting,
+            trade_warmup_required: false,
+            trade_warmup_since: None,
+            trade_warmup_trades: 0,
             ticker_quality: Quality::Connecting,
             liquidation_quality: Quality::Connecting,
             heartbeat_quality: Quality::Connecting,
@@ -179,6 +185,8 @@ impl InstrumentState {
             SourceChannel::All | SourceChannel::Trades | SourceChannel::Heartbeat
         ) {
             self.trades_quality = Quality::Degraded;
+            self.trade_warmup_since = None;
+            self.trade_warmup_trades = 0;
         }
         if matches!(channel, SourceChannel::All | SourceChannel::Ticker) {
             self.last_seen.remove(&SourceChannel::Ticker);

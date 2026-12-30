@@ -52,7 +52,7 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
                 include_str!("fixtures/coinbase-ack.json"),
                 include_str!("fixtures/coinbase-match.json"),
                 r#"{"type":"snapshot","product_id":"ETH-USD","bids":[],"asks":[]}"#,
-                r#"{"type":"heartbeat","product_id":"ETH-USD","time":"2026-12-30T00:00:00Z"}"#,
+                r#"{"type":"heartbeat","product_id":"ETH-USD","last_trade_id":42,"time":"2026-12-30T00:00:00Z"}"#,
             ],
         ),
         (
@@ -92,9 +92,37 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
     }
 
     let mut child = child.spawn()?;
+    let status_path = health.with_extension("status.json");
     let ready = timeout(Duration::from_secs(8), async {
         loop {
-            if std::fs::read_to_string(&health).is_ok_and(|value| value == "ready") {
+            if std::fs::read_to_string(&health).is_ok_and(|value| value == "ready")
+                && let Ok(bytes) = std::fs::read(&status_path)
+                && let Ok(status) = serde_json::from_slice::<Value>(&bytes)
+                && status["recorder"] == "running"
+                && status["instruments"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row["key"]["symbol"] == "BTCUSDT" && row["flow_usable"] == true)
+                })
+            {
+                let venues = status["venues"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("venues"));
+                assert_eq!(venues.len(), 4);
+                assert!(venues.iter().all(|venue| venue["socket_connected"] == true
+                    && venue["subscriptions_confirmed"] == true
+                    && venue["raw_appended_in_session"] == true));
+                let rows = status["instruments"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("instruments"));
+                assert_eq!(rows.len(), 8);
+                assert!(rows.iter().any(|row| row["key"]["symbol"] == "ETHUSDT"
+                    && row["flow_usable"] == false
+                    && row["transport_ready"] == true));
+                assert!(
+                    rows.iter()
+                        .all(|row| row["detectors"]["profile_configured"] == false
+                            && row["detectors"]["net_eligible"] == false)
+                );
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -109,6 +137,18 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
     assert!(status.success());
     ready?;
     assert_eq!(std::fs::read_to_string(&health)?, "stopped");
+    let status: Value = serde_json::from_slice(&std::fs::read(status_path)?)?;
+    assert_eq!(status["recorder"], "stopped");
+    assert!(status["venues"].as_array().ok_or("venues")?.iter().all(
+        |venue| venue["socket_connected"] == false && venue["raw_appended_in_session"] == false
+    ));
+    assert!(
+        status["instruments"]
+            .as_array()
+            .ok_or("instruments")?
+            .iter()
+            .all(|row| row["flow_usable"] == false && row["book_usable"] == false)
+    );
     for server in servers {
         timeout(Duration::from_secs(3), server)
             .await??

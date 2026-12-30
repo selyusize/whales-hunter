@@ -3,12 +3,15 @@ use super::{
     binance, bybit, coinbase, hyperliquid,
 };
 use crate::{Error, RecorderConfig, Venue};
-mod feed;
+pub(crate) mod feed;
 mod recovery;
 mod report;
 mod session;
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
@@ -35,6 +38,7 @@ struct Status {
     ack: u8,
     pong: u64,
     rejected: bool,
+    reconnect_trades: bool,
 }
 
 pub(crate) async fn run(config: RecorderConfig) -> Result<(), Error> {
@@ -71,6 +75,7 @@ pub(crate) async fn run_with_sink(
         let (outbound, requests) = mpsc::channel::<Value>(8);
         let parse = protocol.parse;
         let worker_sink = sink.clone();
+        let recorded = config.recorded.clone();
         let span = tracing::Span::current();
         let worker = tokio::task::spawn_blocking(move || -> Result<_, Error> {
             let _guard = span.enter();
@@ -80,14 +85,28 @@ pub(crate) async fn run_with_sink(
                     Input::Frame(frame, at) => (frame, at),
                     Input::Tick(at) => {
                         if let Some(sink) = &worker_sink {
-                            for symbol in feed::tick(sink, venue, session_id, at)? {
-                                recovery.request(symbol, at, &outbound, sink, session_id)?;
+                            for request in feed::tick(sink, venue, session_id, at)? {
+                                match request {
+                                    feed::RecoveryRequest::Trades(symbol) => {
+                                        if !feedback.borrow().reconnect_trades {
+                                            tracing::warn!(%venue,%session_id,%symbol,"Восстановление сделок через новую сессию");
+                                            feedback.send_modify(|s| s.reconnect_trades = true);
+                                        }
+                                    }
+                                    feed::RecoveryRequest::Book(symbol) => {
+                                        if !feedback.borrow().reconnect_trades {
+                                            recovery
+                                                .request(symbol, at, &outbound, sink, session_id)?;
+                                        }
+                                    }
+                                }
                             }
                         }
                         continue;
                     }
                 };
                 writer.append(&frame)?;
+                recorded.store(true, Ordering::Release);
                 let json = serde_json::from_str::<Value>(&frame.payload);
                 if matches!(venue, Venue::Bybit | Venue::Coinbase)
                     && let (Some(sink), Ok(value)) = (&worker_sink, &json)
@@ -117,8 +136,21 @@ pub(crate) async fn run_with_sink(
                         if !report.count(&frame, channel, ms, &writer)? {
                             feedback.send_modify(|s| s.rejected = true);
                         } else if let (Some(sink), Ok(value)) = (&worker_sink, &json) {
-                            for symbol in feed::ingest(sink, &frame, channel, value, at)? {
-                                recovery.request(symbol, at, &outbound, sink, session_id)?;
+                            for request in feed::ingest(sink, &frame, channel, value, at)? {
+                                match request {
+                                    feed::RecoveryRequest::Trades(symbol) => {
+                                        if !feedback.borrow().reconnect_trades {
+                                            tracing::warn!(%venue,%session_id,%symbol,"Восстановление сделок через новую сессию");
+                                            feedback.send_modify(|s| s.reconnect_trades = true);
+                                        }
+                                    }
+                                    feed::RecoveryRequest::Book(symbol) => {
+                                        if !feedback.borrow().reconnect_trades {
+                                            recovery
+                                                .request(symbol, at, &outbound, sink, session_id)?;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -128,7 +160,11 @@ pub(crate) async fn run_with_sink(
         });
         let (reason, sequence) =
             session::receive(&mut config, &protocol, session_id, tx, status, requests).await;
-        let finished = worker.await?;
+        config.connected.store(false, Ordering::Release);
+        config.ready.store(false, Ordering::Release);
+        let finished = worker.await;
+        config.recorded.store(false, Ordering::Release);
+        let finished = finished?;
         if let Some(sink) = &sink {
             feed::finish(sink, venue, session_id, reason)?;
         }
@@ -148,7 +184,7 @@ pub(crate) async fn run_with_sink(
         if *config.shutdown.borrow() {
             break;
         }
-        if sequence > 100 {
+        if sequence > 100 && reason != "trades_recovery" {
             retries = 0;
         }
         let delay =

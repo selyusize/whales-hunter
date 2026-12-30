@@ -343,3 +343,96 @@ fn raw_capture_and_journal_reproduce_book_impact_and_id() -> Result<(), Box<dyn 
     assert!(replay_research_with_archives(path, vec![incorrect]).is_err());
     Ok(())
 }
+
+#[test]
+fn journal_replays_trade_reconnect_without_old_windows() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("recover.ndjson");
+    let profile = profile();
+    let key = profile.flow.key.clone();
+    let origin = Instant::now();
+    let old = Uuid::nil();
+    let new = Uuid::from_u128(1);
+    let listener = IngestListener::new(Arc::new(IngestHandler::new(
+        [(key.clone(), profile.clone())].into(),
+    )));
+    let mut journal = JournalWriter::create(&path, vec![profile], 1_000_000, origin)?;
+    let inputs = vec![
+        FeedInput::Begin {
+            key: key.clone(),
+            session_id: old,
+        },
+        FeedInput::SubscribedAt {
+            key: key.clone(),
+            session_id: old,
+            at: origin,
+        },
+        event(old, origin, 500, 500, 1, Side::Buy, 50),
+        event(old, origin, 1100, 1100, 2, Side::Buy, 200),
+        FeedInput::Gap {
+            key: key.clone(),
+            session_id: old,
+            channel: SourceChannel::Trades,
+        },
+        FeedInput::Begin {
+            key: key.clone(),
+            session_id: new,
+        },
+        FeedInput::SubscribedAt {
+            key: key.clone(),
+            session_id: new,
+            at: origin + Duration::from_millis(2000),
+        },
+        event(new, origin, 2100, 2100, 3, Side::Buy, 200),
+        event(new, origin, 2200, 2200, 4, Side::Buy, 200),
+        FeedInput::Tick {
+            key: key.clone(),
+            session_id: new,
+            at: origin + Duration::from_millis(3100),
+        },
+        event(new, origin, 4100, 4100, 5, Side::Buy, 200),
+        FeedInput::Tick {
+            key: key.clone(),
+            session_id: new,
+            at: origin + Duration::from_millis(5800),
+        },
+        FeedInput::End {
+            key,
+            session_id: new,
+        },
+    ];
+    let mut live = Vec::new();
+    for input in inputs {
+        live.extend(journal_input(&mut journal, &listener, input)?.research_observations);
+    }
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].window_start_ms, 4000);
+    journal.finish()?;
+    let replay = replay_research(path)?;
+    assert_eq!(replay.version, 2);
+    assert!(
+        replay
+            .transitions
+            .iter()
+            .any(|entry| entry.request_trade_reconnect && entry.session_id == old)
+    );
+    assert!(
+        replay
+            .transitions
+            .iter()
+            .any(|entry| entry.session_id == new
+                && entry.trades_quality == whales::Quality::WarmingUp
+                && !entry.detectors.net_eligible)
+    );
+    assert!(
+        replay
+            .transitions
+            .iter()
+            .any(|entry| entry.session_id == new && entry.detectors.net_eligible)
+    );
+    assert_eq!(
+        serde_json::to_value(replay.observations)?,
+        serde_json::to_value(live)?
+    );
+    Ok(())
+}

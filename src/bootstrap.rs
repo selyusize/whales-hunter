@@ -69,6 +69,9 @@ pub async fn run() -> Result<(), Error> {
     let (stop, shutdown) = watch::channel(false);
     let mut tasks = JoinSet::new();
     let mut states = Vec::new();
+    let source_status = crate::event_register::SourceStatuses::default();
+    let status_path = health.with_extension("status.json");
+    write_status(&status_path, "starting", &states, &source_status).await?;
     let configurations: Vec<crate::ResearchProfile> =
         match std::env::var_os("WHALES_RESEARCH_PROFILES") {
             Some(path) => serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?,
@@ -114,10 +117,20 @@ pub async fn run() -> Result<(), Error> {
             budget
         };
         config.archive_gate = archive_gate.clone();
-        states.push(config.ready.clone());
+        states.push((
+            venue,
+            config.connected.clone(),
+            config.ready.clone(),
+            config.recorded.clone(),
+        ));
         tasks.spawn(
-            crate::event_register::record_with_journal(config, listener.clone(), journal.clone())
-                .in_current_span(),
+            crate::event_register::record_with_journal(
+                config,
+                listener.clone(),
+                journal.clone(),
+                Some(source_status.clone()),
+            )
+            .in_current_span(),
         );
     }
     let uploader = history.as_ref().map(|history| {
@@ -151,9 +164,13 @@ pub async fn run() -> Result<(), Error> {
             _=&mut end=>break,
             Some(result)=tasks.join_next()=>{outcome=result.map_err(Error::from).and_then(|value|value);break;}
             _=timer.tick()=>{
-                let ready=states.iter().all(|s|s.load(Ordering::Acquire));
+                let ready=states.iter().all(|(_,_,ack,_)|ack.load(Ordering::Acquire));
                 if let Err(error)=tokio::fs::write(&health,if ready {"ready"}else{"connecting"}).await {
                     outcome=Err(error.into());
+                    break;
+                }
+                if let Err(error)=write_status(&status_path,"running",&states,&source_status).await {
+                    outcome=Err(error);
                     break;
                 }
             }
@@ -184,7 +201,77 @@ pub async fn run() -> Result<(), Error> {
     {
         outcome = journal.lock().map_err(|_| Error::Integrity)?.finish();
     }
+    if let Err(error) = write_status(
+        &status_path,
+        if outcome.is_ok() { "stopped" } else { "failed" },
+        &states,
+        &source_status,
+    )
+    .await
+    {
+        outcome = outcome.and(Err(error));
+    }
     outcome
+}
+
+type VenueState = (
+    Venue,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+async fn write_status(
+    path: &std::path::Path,
+    recorder: &str,
+    states: &[VenueState],
+    sources: &crate::event_register::SourceStatuses,
+) -> Result<(), Error> {
+    let venues: Vec<_> = states
+        .iter()
+        .map(|(venue, socket, ack, recorded)| {
+            serde_json::json!({
+                "venue": venue,
+                "socket_connected": socket.load(Ordering::Acquire),
+                "subscriptions_confirmed": ack.load(Ordering::Acquire),
+                "raw_appended_in_session": recorded.load(Ordering::Acquire),
+            })
+        })
+        .collect();
+    let mut instruments: Vec<_> = sources
+        .lock()
+        .map_err(|_| Error::Integrity)?
+        .values()
+        .cloned()
+        .collect();
+    instruments.sort_by(|a, b| (a.key.venue, &a.key.symbol).cmp(&(b.key.venue, &b.key.symbol)));
+    for row in &mut instruments {
+        let subscribed = venues.iter().any(|venue| {
+            venue["venue"] == serde_json::json!(row.key.venue)
+                && venue["socket_connected"] == true
+                && venue["subscriptions_confirmed"] == true
+                && venue["raw_appended_in_session"] == true
+        });
+        if recorder != "running" || !subscribed {
+            row.transport_ready = false;
+            row.flow_usable = false;
+            row.book_usable = false;
+            row.detectors.single_eligible = false;
+            row.detectors.net_eligible = false;
+            row.detectors.impact_eligible = false;
+        }
+    }
+    let data = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "recorder": recorder,
+        "updated_at_unix_ms": time::OffsetDateTime::now_utc().unix_timestamp_nanos().div_euclid(1_000_000) as i64,
+        "venues": venues,
+        "instruments": instruments,
+    }))?;
+    let temp = path.with_extension("tmp");
+    tokio::fs::write(&temp, data).await?;
+    tokio::fs::rename(temp, path).await?;
+    Ok(())
 }
 
 fn profile_map(
@@ -224,6 +311,8 @@ pub struct JournalTransition {
     pub flow_usable: bool,
     pub book_usable: bool,
     pub request_book_recovery: bool,
+    pub request_trade_reconnect: bool,
+    pub detectors: crate::observation::command::ingest::command::DetectorReadiness,
     pub late_trade: bool,
     pub reason: Option<String>,
 }
@@ -259,6 +348,7 @@ pub fn replay_research_with_archives(
     let origin = std::time::Instant::now();
     let mut observations = Vec::new();
     let mut transitions = Vec::new();
+    let mut detector_states = std::collections::HashMap::new();
     let verify_raw = !segments.is_empty();
     let mut raw = std::collections::HashMap::new();
     let mut raw_gaps = 0u64;
@@ -325,9 +415,13 @@ pub fn replay_research_with_archives(
         {
             return Err(Error::Capacity);
         }
+        let detectors_changed =
+            detector_states.insert(result.key.clone(), result.detectors) != Some(result.detectors);
         if result.changed
+            || detectors_changed
             || result.reason.is_some()
             || result.request_book_recovery
+            || result.request_trade_reconnect
             || result.research_late_trade
         {
             if transitions.len() >= format::MAX_OBSERVATIONS {
@@ -346,6 +440,8 @@ pub fn replay_research_with_archives(
                 flow_usable: result.flow_usable,
                 book_usable: result.book_usable,
                 request_book_recovery: result.request_book_recovery,
+                request_trade_reconnect: result.request_trade_reconnect,
+                detectors: result.detectors,
                 late_trade: result.research_late_trade,
                 reason: result.reason,
             });

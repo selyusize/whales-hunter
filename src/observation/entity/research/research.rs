@@ -138,6 +138,14 @@ impl ResearchState {
         closed
     }
 
+    pub fn eligible(&self, now: i64) -> bool {
+        let start = now.div_euclid(1000).saturating_mul(1000);
+        self.ready_since.is_some_and(|ready| ready <= start)
+            && start >= self.config.flow.available_at_ms
+            && start >= self.config.flow.trained_until_ms
+            && start < self.config.flow.trained_until_ms.saturating_add(86_400_000)
+    }
+
     pub fn accept(&mut self, trade: Trade, received_ms: i64) -> Result<bool, Error> {
         let start = trade
             .executed_at_ms

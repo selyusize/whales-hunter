@@ -29,6 +29,7 @@ pub(super) async fn receive(
         }
         return ("connect", 0);
     };
+    config.connected.store(true, Ordering::Release);
     for request in &protocol.requests {
         let send = socket.send(Message::text(request.to_string()));
         if !matches!(timeout(Duration::from_secs(5), send).await, Ok(Ok(()))) {
@@ -48,6 +49,7 @@ pub(super) async fn receive(
             changed=status.changed()=>{
                 let state=*status.borrow_and_update();
                 if changed.is_err() || state.rejected {break "protocol";}
+                if state.reconnect_trades {break "trades_recovery";}
                 if state.ack==3 && !config.ready.swap(true,Ordering::AcqRel){
                     tracing::info!(venue=%config.venue,%session_id,state="ready","Подписки подтверждены");
                     deadline=Instant::now()+Duration::from_secs(40);

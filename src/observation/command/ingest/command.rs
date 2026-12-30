@@ -11,6 +11,14 @@ pub struct Command {
     pub input: FeedInput,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DetectorReadiness {
+    pub profile_configured: bool,
+    pub single_eligible: bool,
+    pub net_eligible: bool,
+    pub impact_eligible: bool,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct IngestResult {
     pub key: InstrumentKey,
@@ -28,6 +36,8 @@ pub struct IngestResult {
     pub flow_usable: bool,
     pub book_usable: bool,
     pub request_book_recovery: bool,
+    pub request_trade_reconnect: bool,
+    pub detectors: DetectorReadiness,
     pub reason: Option<String>,
     pub research_observations: Vec<ResearchObservation>,
     pub research_late_trade: bool,
