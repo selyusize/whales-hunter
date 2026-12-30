@@ -79,6 +79,8 @@ impl JournalWriter {
             finished: false,
         };
         writer.write(&Entry::Header(header))?;
+        writer.file.get_ref().sync_all()?;
+        writer.directory.sync_all()?;
         Ok(writer)
     }
 

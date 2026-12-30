@@ -131,7 +131,9 @@ impl HistoryStorage for Local {
                         && (key.ends_with(".json")
                             || key.ends_with(".zst")
                             || key.ends_with(".gap")
-                            || key.ends_with(".part"))
+                            || key.ends_with(".part")
+                            || key.ends_with(super::journal_catalog::SUFFIX)
+                            || key.ends_with(super::journal_catalog::MANIFEST_SUFFIX))
                     {
                         keys.push(key);
                     }

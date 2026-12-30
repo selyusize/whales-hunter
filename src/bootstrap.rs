@@ -36,6 +36,7 @@ pub async fn run() -> Result<(), Error> {
     let lock = File::create(dir.join(".recorder.lock"))?;
     lock.try_lock().map_err(|e| Error::Config(e.to_string()))?;
     infrastructure::archive::gap::recover(&dir)?;
+    infrastructure::archive::journal_catalog::recover(&dir)?;
     let health = config::health_path();
     tokio::fs::write(&health, "connecting").await?;
     let archive_gate = Arc::new(Mutex::new(()));
@@ -52,10 +53,16 @@ pub async fn run() -> Result<(), Error> {
         };
     let profiles = profile_map(configurations.clone())?;
     let journal_limit = (budget / 10).min(infrastructure::journal::format::MAX_BYTES);
-    let journal = match std::env::var_os("WHALES_RESEARCH_JOURNAL") {
+    let journal_path = std::env::var_os("WHALES_RESEARCH_JOURNAL").map(PathBuf::from);
+    let managed_journal = journal_path
+        .as_ref()
+        .map(|path| infrastructure::archive::journal_catalog::managed_path(&dir, path))
+        .transpose()?
+        .flatten();
+    let journal = match journal_path {
         Some(path) => Some(Arc::new(Mutex::new(
             infrastructure::journal::writer::JournalWriter::create(
-                &PathBuf::from(path),
+                &path,
                 configurations,
                 journal_limit,
                 std::time::Instant::now(),
@@ -113,7 +120,14 @@ pub async fn run() -> Result<(), Error> {
                 let mut delay = 5;
                 loop {
                     match upload(&history).await {
-                        Ok(report) if report.pending.is_empty() => delay = 5,
+                        Ok(report)
+                            if report
+                                .pending
+                                .iter()
+                                .all(|key| report.open_journals.contains(key)) =>
+                        {
+                            delay = 5
+                        }
                         Ok(_) => delay = (delay * 2).min(300),
                         Err(error) => {
                             tracing::warn!(%error,"Синхронизация истории отложена");
@@ -161,6 +175,20 @@ pub async fn run() -> Result<(), Error> {
         task.abort();
         let _ = task.await;
     }
+    if let Some(journal) = journal {
+        if outcome.is_ok() {
+            outcome = journal.lock().map_err(|_| Error::Integrity)?.finish();
+        }
+        drop(journal);
+        if let Some(path) = managed_journal {
+            if outcome.is_ok() {
+                outcome = infrastructure::archive::journal_catalog::close(&path);
+            } else {
+                let recovered = infrastructure::archive::journal_catalog::recover(&dir);
+                outcome = outcome.and(recovered);
+            }
+        }
+    }
     if let Some(history) = history
         && !matches!(
             tokio::time::timeout(Duration::from_secs(10), upload(&history)).await,
@@ -168,11 +196,6 @@ pub async fn run() -> Result<(), Error> {
         )
     {
         tracing::warn!("Закрытые сегменты останутся в очереди до следующего запуска");
-    }
-    if let Some(journal) = journal
-        && outcome.is_ok()
-    {
-        outcome = journal.lock().map_err(|_| Error::Integrity)?.finish();
     }
     if let Err(error) = write_status(
         &status_path,
@@ -506,6 +529,7 @@ async fn upload(history: &History) -> Result<SyncReport, Error> {
         matched = report.matched.len(),
         conflicts = report.conflicts.len(),
         gaps = report.gaps.len(),
+        open_journals = report.open_journals.len(),
         pending = report.pending.len(),
         pending_bytes = report.pending_bytes,
         oldest_pending_seconds = report.oldest_pending_seconds,

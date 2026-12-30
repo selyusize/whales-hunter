@@ -1,4 +1,5 @@
 pub(crate) mod gap;
+pub(crate) mod journal_catalog;
 pub(crate) mod local;
 pub(crate) mod manifest;
 pub(crate) mod reader;

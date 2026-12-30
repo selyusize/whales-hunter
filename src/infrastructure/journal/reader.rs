@@ -6,8 +6,8 @@ use std::{
     path::Path,
 };
 
-pub struct JournalReader {
-    file: BufReader<File>,
+pub struct JournalReader<R: Read = File> {
+    file: BufReader<R>,
     pub profiles: Vec<ResearchProfile>,
     pub profile_sha256: String,
     count: u64,
@@ -16,14 +16,24 @@ pub struct JournalReader {
     bytes: u64,
 }
 
-impl JournalReader {
+impl JournalReader<File> {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let file = File::open(path)?;
         if !file.metadata()?.is_file() || file.metadata()?.len() > format::MAX_BYTES {
             return Err(Error::Capacity);
         }
+        let size = file.metadata()?.len();
+        Self::from_reader(file, size)
+    }
+}
+
+impl<R: Read> JournalReader<R> {
+    pub fn from_reader(source: R, size: u64) -> Result<Self, Error> {
+        if size > format::MAX_BYTES {
+            return Err(Error::Capacity);
+        }
         let mut reader = Self {
-            file: BufReader::new(file),
+            file: BufReader::new(source),
             profiles: Vec::new(),
             profile_sha256: String::new(),
             count: 0,

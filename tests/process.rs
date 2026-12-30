@@ -12,7 +12,7 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
     std::fs::create_dir(&live)?;
     let health = dir.path().join("health");
     let log = dir.path().join("recorder.log");
-    let journal = dir.path().join("research.ndjson");
+    let journal = live.join("research.control.ndjson");
     let mut child = Command::new(env!("CARGO_BIN_EXE_whales"));
     child
         .env_clear()
@@ -197,6 +197,44 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
             .collect()
     );
 
+    let catalog: Value =
+        serde_json::from_slice(&std::fs::read(journal.with_extension("manifest"))?)?;
+    assert_eq!(catalog["key"], "live/research.control.ndjson");
+    let sessions = catalog["sessions"].as_array().ok_or("sessions")?;
+    assert_eq!(sessions.len(), 4);
+    for path in &raw_paths {
+        let frames = read_segment(path)?;
+        let first = frames.first().ok_or("пустой сегмент")?;
+        let last = frames.last().ok_or("пустой сегмент")?;
+        let row = sessions
+            .iter()
+            .find(|row| {
+                row["session_id"] == first.session_id.to_string()
+                    && row["venue"] == first.venue.to_string()
+            })
+            .ok_or("нет связи с raw session")?;
+        assert!(
+            row["first_event_frame"]
+                .as_u64()
+                .is_some_and(|seq| seq >= first.sequence)
+        );
+        assert!(
+            row["last_event_frame"]
+                .as_u64()
+                .is_some_and(|seq| seq <= last.sequence)
+        );
+    }
+    assert_eq!(catalog["stored_bytes"], std::fs::metadata(&journal)?.len());
+    let listed = Command::new(env!("CARGO_BIN_EXE_whales"))
+        .env_clear()
+        .env("BYBIT_HISTORY_ROOT", dir.path())
+        .arg("history-list")
+        .output()?;
+    assert!(listed.status.success());
+    assert!(
+        serde_json::from_slice::<Vec<String>>(&listed.stdout)?
+            .contains(&"live/research.control.ndjson".into())
+    );
     let replayed = whales::replay_research_with_archives(journal.clone(), raw_paths.clone())?;
     assert!(replayed.records > 20);
     assert!(replayed.observations.is_empty());
@@ -253,5 +291,31 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
             && fields["book"] == "Degraded"
             && fields["book_usable"] == false
     }));
+    let audit = || {
+        Command::new(env!("CARGO_BIN_EXE_whales"))
+            .env_clear()
+            .env("BYBIT_HISTORY_ROOT", dir.path())
+            .arg("history-audit")
+            .output()
+    };
+    let ok = audit()?;
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+    let missing = raw_paths.first().ok_or("нет raw пути")?;
+    std::fs::rename(missing, dir.path().join("removed.zst"))?;
+    std::fs::rename(
+        missing.with_extension("json"),
+        dir.path().join("removed.json"),
+    )?;
+    let bad = audit()?;
+    assert!(!bad.status.success());
+    let report: Value = serde_json::from_slice(&bad.stdout)?;
+    assert_eq!(
+        report["conflicts"],
+        serde_json::json!(["live/research.control.ndjson"])
+    );
     Ok(())
 }

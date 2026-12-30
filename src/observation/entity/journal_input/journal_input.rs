@@ -3,7 +3,7 @@ use crate::{
     observation::entity::{
         instrument::instrument::FeedInput,
         instrument_key::instrument_key::{InstrumentKey, SourceChannel},
-        market_event::market_event::MarketEvent,
+        market_event::market_event::{MarketEvent, MarketVenue},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -129,6 +129,30 @@ impl CapturedInput {
                 channel: *channel,
             },
         })
+    }
+
+    pub fn session(&self) -> (MarketVenue, Uuid) {
+        match self {
+            Self::Event { event } | Self::TimedEvent { event, .. } => {
+                (event.venue, event.session_id)
+            }
+            Self::Begin { key, session_id }
+            | Self::Subscribed { key, session_id }
+            | Self::SubscribedAt {
+                key, session_id, ..
+            }
+            | Self::Tick {
+                key, session_id, ..
+            }
+            | Self::BookRecoveryStarted { key, session_id }
+            | Self::BookResubscribed {
+                key, session_id, ..
+            }
+            | Self::End { key, session_id }
+            | Self::Gap {
+                key, session_id, ..
+            } => (key.venue, *session_id),
+        }
     }
 
     pub fn event(&self) -> Option<&MarketEvent> {

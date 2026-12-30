@@ -150,6 +150,8 @@ impl History {
                 .await?
                 .into_iter()
                 .collect::<std::collections::HashSet<_>>();
+            let journal_names: Vec<_> = names.iter().cloned().collect();
+            keys.extend(super::journal_catalog::keys(&journal_names));
             for name in &names {
                 if name.ends_with(".gap")
                     || (name.ends_with(".zst") && names.contains(&manifest_key(name)?))

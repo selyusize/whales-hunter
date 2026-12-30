@@ -19,6 +19,7 @@ enum Reason {
     UnfinishedPart,
     UnpublishedSegment,
     LegacyMarker,
+    UnfinishedJournal,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -183,6 +184,14 @@ pub(super) async fn read_marker(
     }
     GapManifest::parse(&bytes, key)?;
     Ok(Some(bytes))
+}
+
+pub(super) fn mark_unfinished_journal(path: &Path) -> Result<(), Error> {
+    write_gap(
+        &path.with_extension("gap"),
+        Reason::UnfinishedJournal,
+        Some(fs::metadata(path)?.len()),
+    )
 }
 
 pub(crate) fn recover(dir: &Path) -> Result<(), Error> {

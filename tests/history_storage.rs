@@ -115,7 +115,7 @@ impl HistoryStorage for Remote {
         self.files.read(key).await
     }
     async fn create(&self, key: &str, bytes: Vec<u8>) -> std::result::Result<bool, StorageError> {
-        if (key.ends_with(".json") || key.ends_with(".gap"))
+        if (key.ends_with(".json") || key.ends_with(".gap") || key.ends_with(".control.manifest"))
             && self.interrupt.swap(false, Ordering::SeqCst)
         {
             return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
@@ -546,5 +546,142 @@ async fn sigkill_leaves_auditable_gap_after_recorder_restart() -> Result {
     );
     assert_eq!(fs::read(marker)?, bytes);
     assert!(part.is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn journal_catalog_recovers_closed_and_exposes_incomplete_control() -> Result {
+    use std::{sync::Arc, time::Instant};
+    use whales::{
+        FeedInput, IngestHandler, IngestListener, InstrumentKey, JournalWriter, MarketKind,
+        MarketVenue, journal_input,
+    };
+
+    let source = tempfile::tempdir()?;
+    let live = source.path().join("live");
+    fs::create_dir(&live)?;
+    let path = live.join("closed.control.ndjson");
+    let listener = IngestListener::new(Arc::new(IngestHandler::default()));
+    let mut journal = JournalWriter::create(&path, vec![], 1_000_000, Instant::now())?;
+    let key = InstrumentKey {
+        venue: MarketVenue::Bybit,
+        market: MarketKind::LinearPerpetual,
+        symbol: "BTCUSDT".into(),
+    };
+    let session = uuid::Uuid::new_v4();
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::Begin {
+            key,
+            session_id: session,
+        },
+    )?;
+    journal.finish()?;
+    drop(journal);
+    let local = Local::new(source.path().into());
+    let target = tempfile::tempdir()?;
+    fs::create_dir(target.path().join("live"))?;
+    let remote = Remote {
+        files: Local::new(target.path().into()),
+        interrupt: AtomicBool::new(true),
+    };
+    let sync = HistorySync::new(&local, &remote, "control");
+    let report = sync.sync_pending().await?;
+    assert_eq!(report.pending, ["live/closed.control.ndjson"]);
+    assert_eq!(report.open_journals, ["live/closed.control.ndjson"]);
+    assert!(remote.list().await?.is_empty());
+    let mut cmd = cli();
+    let idle = std::net::TcpListener::bind("127.0.0.1:0")?;
+    for venue in ["BYBIT", "BINANCE", "COINBASE", "HYPERLIQUID"] {
+        cmd.env(
+            format!("WHALES_{venue}"),
+            format!("ws://{}", idle.local_addr()?),
+        );
+    }
+    cmd.env("WHALES_LIVE", &live)
+        .env("WHALES_RUN_SECONDS", "0")
+        .env("WHALES_HEALTH_FILE", source.path().join("health"));
+    assert!(cmd.output()?.status.success());
+    let manifest = path.with_extension("manifest");
+    let bytes = fs::read(&manifest)?;
+    let value: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(value["sessions"][0]["session_id"], session.to_string());
+    assert_eq!(value["sessions"][0]["normalized_events"], 0);
+    assert_eq!(value["records"], 1);
+    let report = sync.sync_pending().await?;
+    assert_eq!(report.pending, ["live/closed.control.ndjson"]);
+    assert!(report.open_journals.is_empty());
+    assert_eq!(remote.list().await?, ["live/closed.control.ndjson"]);
+    let report = sync.sync_pending().await?;
+    assert_eq!(report.matched, ["live/closed.control.ndjson"]);
+    assert_eq!(
+        remote.read("live/closed.control.manifest").await?,
+        Some(bytes.clone())
+    );
+    assert_eq!(
+        remote.read("live/closed.control.ndjson").await?,
+        Some(fs::read(&path)?)
+    );
+    assert!(cmd.output()?.status.success());
+    assert_eq!(fs::read(manifest)?, bytes);
+    let incomplete = live.join("unfinished.control.ndjson");
+    let writer = JournalWriter::create(&incomplete, vec![], 1_000_000, Instant::now())?;
+    drop(writer);
+    let audit = cli()
+        .env("BYBIT_HISTORY_ROOT", source.path())
+        .arg("history-audit")
+        .output()?;
+    assert!(!audit.status.success());
+    let report: Value = serde_json::from_slice(&audit.stdout)?;
+    assert_eq!(
+        report["conflicts"],
+        serde_json::json!(["live/unfinished.control.ndjson"])
+    );
+    assert!(cmd.output()?.status.success());
+    let gap = incomplete.with_extension("gap");
+    let gap_bytes = fs::read(&gap)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&gap_bytes)?["reason"],
+        "unfinished_journal"
+    );
+    let report = sync.sync_pending().await?;
+    assert_eq!(report.gaps, ["live/unfinished.control.gap"]);
+    assert_eq!(report.uploaded, ["live/unfinished.control.gap"]);
+    assert_eq!(
+        remote.read("live/unfinished.control.gap").await?,
+        Some(gap_bytes)
+    );
+    assert!(
+        remote
+            .read("live/unfinished.control.ndjson")
+            .await?
+            .is_none()
+    );
+    let listed = cli()
+        .env("BYBIT_HISTORY_ROOT", source.path())
+        .arg("history-list")
+        .output()?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&listed.stdout)?,
+        serde_json::json!(["live/closed.control.ndjson", "live/unfinished.control.gap"])
+    );
+    assert!(whales::replay_research(incomplete).is_err());
+    let before = fs::read(&path)?;
+    fs::write(&path, b"tampered")?;
+    let audit = cli()
+        .env("BYBIT_HISTORY_ROOT", source.path())
+        .arg("history-audit")
+        .output()?;
+    assert!(!audit.status.success());
+    let report: Value = serde_json::from_slice(&audit.stdout)?;
+    assert_eq!(
+        report["conflicts"],
+        serde_json::json!(["live/closed.control.ndjson"])
+    );
+    assert_eq!(
+        remote.read("live/closed.control.ndjson").await?,
+        Some(before)
+    );
     Ok(())
 }
