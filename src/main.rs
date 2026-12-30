@@ -1,5 +1,15 @@
 #[tokio::main]
 async fn main() -> Result<(), whales::Error> {
+    if std::env::args().nth(1).as_deref() == Some("replay") {
+        let segments = std::env::args_os()
+            .skip(2)
+            .map(std::path::PathBuf::from)
+            .collect();
+        let report = whales::replay(whales::ReplayInput { segments })?;
+        serde_json::to_writer(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("verify") {
         let path = std::env::args_os()
             .nth(2)

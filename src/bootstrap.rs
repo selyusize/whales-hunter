@@ -87,3 +87,9 @@ pub async fn run() -> Result<(), Error> {
     }
     outcome
 }
+
+pub fn replay(input: crate::ReplayInput) -> Result<crate::ReplayReport, Error> {
+    let source = infrastructure::archive::replay::ArchiveReplay;
+    let handler = crate::observation::command::replay::handler::Handler::new(&source);
+    crate::cli::replay::replay(input, &handler)
+}

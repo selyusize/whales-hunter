@@ -1,0 +1,67 @@
+use super::command::{Command, ReplayEntry, ReplayReport};
+use crate::{
+    Error,
+    observation::{
+        entity::market_event::market_event::{MarketData, Trade},
+        port::replay_source::{ReplaySource, SourceEntry},
+    },
+};
+use std::collections::{HashMap, HashSet};
+
+pub struct Handler<'a> {
+    source: &'a dyn ReplaySource,
+}
+
+impl<'a> Handler<'a> {
+    pub fn new(source: &'a dyn ReplaySource) -> Self {
+        Self { source }
+    }
+
+    pub fn handle(&self, command: Command) -> Result<ReplayReport, Error> {
+        if command.segments.is_empty() {
+            return Err(Error::Config("Укажите хотя бы один сегмент".into()));
+        }
+        let mut report = ReplayReport::default();
+        let mut seen = HashMap::<_, Trade>::new();
+        let mut conflicts = HashSet::new();
+        for segment in command.segments {
+            for entry in self.source.read(&segment) {
+                match entry {
+                    SourceEntry::Event(event) => {
+                        if let MarketData::Trade(trade) = &event.data {
+                            let key = (
+                                event.venue,
+                                event.market,
+                                event.symbol.clone(),
+                                trade.id.clone(),
+                            );
+                            if let Some(first) = seen.get(&key) {
+                                if first == trade && !conflicts.contains(&key) {
+                                    report.duplicate_trades += 1;
+                                } else {
+                                    report.conflicting_trades += 1;
+                                    conflicts.insert(key);
+                                    report.entries.push(ReplayEntry::Gap {
+                                        segment: segment.clone(),
+                                        reason: format!(
+                                            "Конфликт ID сделки {}: {} в кадре {}",
+                                            trade.id, event.symbol, event.frame_sequence
+                                        ),
+                                    });
+                                }
+                                continue;
+                            }
+                            seen.insert(key, trade.clone());
+                        }
+                        report.entries.push(ReplayEntry::Event { event });
+                    }
+                    SourceEntry::Gap(reason) => report.entries.push(ReplayEntry::Gap {
+                        segment: segment.clone(),
+                        reason,
+                    }),
+                }
+            }
+        }
+        Ok(report)
+    }
+}
