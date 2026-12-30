@@ -48,6 +48,8 @@ pub(super) async fn receive(
             _=config.shutdown.changed()=>break "shutdown",
             changed=status.changed()=>{
                 let state=*status.borrow_and_update();
+                if state.queue_overflow {break "instrument_queue";}
+                if state.worker_failed {break "instrument_worker";}
                 if changed.is_err() || state.rejected {break "protocol";}
                 if state.reconnect_trades {break "trades_recovery";}
                 if state.ack==3 && !config.ready.swap(true,Ordering::AcqRel){

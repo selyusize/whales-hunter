@@ -98,8 +98,7 @@ pub(super) fn ingest(
     value: &Value,
     at: Instant,
     report: &mut super::report::Report,
-) -> Result<Vec<RecoveryRequest>, Error> {
-    let mut recoveries = Vec::new();
+) -> Result<(), Error> {
     let decode = match frame.venue {
         Venue::Bybit => bybit::decode::decode,
         Venue::Binance => binance::decode::decode,
@@ -117,12 +116,10 @@ pub(super) fn ingest(
                     .exchange_time_ms
                     .and_then(|ms| i64::try_from(received - i128::from(ms)).ok());
                 report.decoded(channel, &event.symbol, lag);
-                if let Some(symbol) = sink(FeedInput::TimedEvent {
+                sink(FeedInput::TimedEvent {
                     event: Box::new(event),
                     at,
-                })? {
-                    recoveries.push(symbol);
-                }
+                })?;
             }
         }
         Err(error) => {
@@ -163,37 +160,27 @@ pub(super) fn ingest(
                     continue;
                 }
                 report.decode_gap(channel, &key.symbol);
-                if let Some(symbol) = sink(FeedInput::Gap {
+                sink(FeedInput::Gap {
                     key,
                     session_id: frame.session_id,
                     channel: source,
-                })? {
-                    recoveries.push(symbol);
-                }
+                })?;
             }
             tracing::warn!(venue=%frame.venue, session_id=%frame.session_id, sequence=frame.sequence, %error, "Кадр записан, но не декодирован");
         }
     }
-    Ok(recoveries)
+    Ok(())
 }
 
-pub(super) fn tick(
-    sink: &Sink,
-    venue: Venue,
-    session_id: Uuid,
-    at: Instant,
-) -> Result<Vec<RecoveryRequest>, Error> {
-    let mut recoveries = Vec::new();
+pub(super) fn tick(sink: &Sink, venue: Venue, session_id: Uuid, at: Instant) -> Result<(), Error> {
     for key in keys(venue) {
-        if let Some(symbol) = sink(FeedInput::Tick {
+        sink(FeedInput::Tick {
             key,
             session_id,
             at,
-        })? {
-            recoveries.push(symbol);
-        }
+        })?;
     }
-    Ok(recoveries)
+    Ok(())
 }
 
 pub(super) fn recovery_started(
