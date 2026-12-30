@@ -17,15 +17,32 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Instant};
 use uuid::Uuid;
 
+pub const MAX_NAMED_PROFILES: usize = 16;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ResearchProfile {
     pub flow: Profile,
     pub tick_size: Option<Decimal>,
 }
 
+impl ResearchProfile {
+    pub fn valid(&self) -> bool {
+        self.flow.duration_ms == 1000
+            && self.flow.step_ms == 1000
+            && self.flow.available_at_ms >= self.flow.trained_until_ms
+            && self.flow.trained_until_ms.rem_euclid(86_400_000) == 0
+            && !self.flow.key.symbol.is_empty()
+            && self.tick_size.is_none_or(|tick| tick > Decimal::ZERO)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ResearchObservation {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_id: Option<Uuid>,
     pub key: InstrumentKey,
     pub window_start_ms: i64,
     pub signals: Vec<Signal>,
@@ -48,10 +65,34 @@ impl ResearchObservation {
             start_ms,
         ))?)))
     }
+    pub fn named_identity(
+        profile: &ResearchProfile,
+        session: Uuid,
+        name: &str,
+        activation: Uuid,
+        start_ms: i64,
+    ) -> Result<String, Error> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            "whales-research-named-v1",
+            profile,
+            session,
+            name,
+            activation,
+            start_ms,
+        ))?)))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Activation {
+    pub id: Uuid,
+    pub at: Instant,
+    pub received_ms: i64,
 }
 
 pub(crate) struct ResearchState {
     pub config: ResearchProfile,
+    pub activation: Option<Activation>,
     pub books: BookHistory,
     pub context: ContextHistory,
     pub last_received_ms: Option<i64>,
@@ -66,11 +107,20 @@ impl ResearchState {
             books: BookHistory::new(config.flow.key.clone(), config.tick_size),
             context: ContextHistory::new(config.flow.key.clone()),
             config,
+            activation: None,
             last_received_ms: None,
             anchor: None,
             ready_since: None,
             windows: BTreeMap::new(),
         }
+    }
+
+    pub fn activate(config: ResearchProfile, activation: Activation) -> Self {
+        let mut state = Self::new(config);
+        state.activation = Some(activation);
+        state.last_received_ms = Some(activation.received_ms);
+        state.anchor = Some((activation.at, activation.received_ms));
+        state
     }
 
     pub fn clock(&mut self, received_ms: Option<i64>, at: Option<Instant>) -> Option<i64> {

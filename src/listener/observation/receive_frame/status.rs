@@ -16,6 +16,8 @@ pub(crate) struct SourceStatus {
     pub flow_usable: bool,
     pub book_usable: bool,
     pub detectors: DetectorReadiness,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub named_detectors: std::collections::BTreeMap<String, DetectorReadiness>,
 }
 
 impl From<&IngestResult> for SourceStatus {
@@ -32,6 +34,7 @@ impl From<&IngestResult> for SourceStatus {
             flow_usable: result.flow_usable,
             book_usable: result.book_usable,
             detectors: result.detectors,
+            named_detectors: result.named_detectors.clone(),
         }
     }
 }

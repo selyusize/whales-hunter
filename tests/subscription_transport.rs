@@ -1,8 +1,8 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::TcpListener,
@@ -12,9 +12,11 @@ use tokio::{
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use uuid::Uuid;
 use whales::{
-    InstrumentKey, MarketKind, MarketVenue, RecorderConfig, Venue,
+    FeedInput, FlowProfile, IngestHandler, IngestListener, InstrumentKey, JournalWriter,
+    MarketKind, MarketVenue, RecorderConfig, ResearchProfile, Venue, journal_input,
+    replay_research,
     subscriptions::{
-        Application, Declaration, EventType, Operation, Principal, PutRequest, Request,
+        Application, Declaration, Operation, Principal, ProfileCatalog, PutRequest, Request,
         TransportNotice, run_bybit_transport,
     },
 };
@@ -82,10 +84,40 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
     let TransportNotice::Connected { session } = notice(&mut receiver).await else {
         panic!("no actual connection")
     };
-    let mut runtime = Application::new(HashMap::from([(
-        (key("BTCUSDT"), "flow-1s-v1".into()),
-        BTreeSet::from([EventType::FlowBurst]),
-    )]));
+    let now = i64::try_from(
+        time::OffsetDateTime::now_utc()
+            .unix_timestamp_nanos()
+            .div_euclid(1_000_000),
+    )?;
+    let trained = now.div_euclid(86_400_000) * 86_400_000;
+    let catalog = ProfileCatalog::new(vec![(
+        "flow-1s-v1".into(),
+        ResearchProfile {
+            flow: FlowProfile {
+                key: key("BTCUSDT"),
+                duration_ms: 1000,
+                step_ms: 1000,
+                trained_until_ms: trained,
+                available_at_ms: trained,
+                single: None,
+                net: Some(rust_decimal::Decimal::ONE),
+            },
+            tick_size: Some(rust_decimal::Decimal::ONE),
+        },
+    )])?;
+    let mut runtime = Application::new(catalog.supported());
+    let listener = IngestListener::new(Arc::new(IngestHandler::default()));
+    let journal_path = dir.path().join("profiles.ndjson");
+    let origin = Instant::now();
+    let mut journal = JournalWriter::create(&journal_path, vec![], 1_000_000, origin)?;
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::Begin {
+            key: key("BTCUSDT"),
+            session_id: session,
+        },
+    )?;
     assert!(runtime.begin_session(MarketVenue::Bybit, session));
     let one = declaration(None, "one", 0, true);
     let two = declaration(None, "two", 0, true);
@@ -130,9 +162,27 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
             json!({"op":"subscribe","success":true,"req_id":wire["req_id"]}).to_string(),
         ))
         .await?;
-    let TransportNotice::Acknowledged { request, accepted } = notice(&mut receiver).await else {
+    let TransportNotice::Acknowledged {
+        request,
+        accepted,
+        frame_sequence: ack_sequence,
+        received_at: ack_received_at,
+        at: ack_at,
+    } = notice(&mut receiver).await
+    else {
         panic!("no correlated subscribe ACK")
     };
+    assert_eq!(ack_sequence, 3);
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::SubscribedAt {
+            key: request.key.clone(),
+            session_id: session,
+            at: ack_at,
+        },
+    )?;
+
     assert_eq!(request, sub);
     assert!(accepted && runtime.acknowledge(&request, true));
     let profile = runtime.reconcile(&desired)?;
@@ -141,8 +191,26 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
         profile[0].operation,
         Operation::StartProfile("flow-1s-v1".into())
     );
-    // Calculation remains a fixture; this test exercises actual WS transport only.
-    assert!(runtime.acknowledge(&profile[0], true));
+    let activation_id = profile[0].id;
+    let profile_name = "flow-1s-v1";
+    let installed = journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::ActivateProfile {
+            key: profile[0].key.clone(),
+            session_id: session,
+            name: profile_name.into(),
+            config: catalog.get(&profile[0].key, profile_name).unwrap().clone(),
+            activation_id,
+            at: ack_at,
+            received_ms: i64::try_from(
+                ack_received_at.unix_timestamp_nanos().div_euclid(1_000_000),
+            )?,
+        },
+    )?;
+    assert!(!installed.ignored && installed.named_detectors[profile_name].profile_configured);
+    assert!(!installed.named_detectors[profile_name].net_eligible);
+    assert!(runtime.acknowledge(&profile[0], !installed.ignored));
     socket
         .send(Message::text(btc.replace("BTCUSDT", "ETHUSDT")))
         .await?;
@@ -153,7 +221,7 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
         frame_sequence,
         received_at,
         events,
-        ..
+        at,
     } = notice(&mut receiver).await
     else {
         panic!("no market frame")
@@ -165,6 +233,65 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
     assert_eq!(delivered_session, session);
     assert_eq!(frame_sequence, 5);
     assert_eq!(events[0].received_at, Some(received_at));
+    for event in events {
+        journal_input(
+            &mut journal,
+            &listener,
+            FeedInput::TimedEvent {
+                event: Box::new(event),
+                at,
+            },
+        )?;
+    }
+    // The old fixture trade only establishes a receive-time anchor. The next
+    // complete window uses a freshly timestamped frame on the same local socket.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut fresh: Value = serde_json::from_str(btc)?;
+    let trade_ms = i64::try_from(
+        time::OffsetDateTime::now_utc()
+            .unix_timestamp_nanos()
+            .div_euclid(1_000_000),
+    )?;
+    fresh["ts"] = json!(trade_ms);
+    fresh["data"][0]["T"] = json!(trade_ms);
+    fresh["data"][0]["i"] = json!("fresh");
+    socket.send(Message::text(fresh.to_string())).await?;
+    let TransportNotice::Data {
+        events,
+        at: fresh_at,
+        ..
+    } = notice(&mut receiver).await
+    else {
+        panic!("no fresh market frame")
+    };
+    for event in events {
+        journal_input(
+            &mut journal,
+            &listener,
+            FeedInput::TimedEvent {
+                event: Box::new(event),
+                at: fresh_at,
+            },
+        )?;
+    }
+    let finished = journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::Tick {
+            key: key("BTCUSDT"),
+            session_id: session,
+            at: fresh_at + Duration::from_secs(2),
+        },
+    )?;
+    assert_eq!(finished.research_observations.len(), 1);
+    assert_eq!(
+        finished.research_observations[0].profile_name.as_deref(),
+        Some(profile_name)
+    );
+    assert_eq!(
+        finished.research_observations[0].activation_id,
+        Some(activation_id)
+    );
 
     let one_off = declaration(Some(&one), "one", 1, false);
     assert!(
@@ -185,7 +312,18 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
         stop[0].operation,
         Operation::StopProfile("flow-1s-v1".into())
     );
-    assert!(runtime.acknowledge(&stop[0], true));
+    let removed = journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::DeactivateProfile {
+            key: stop[0].key.clone(),
+            session_id: session,
+            name: profile_name.into(),
+            activation_id,
+        },
+    )?;
+    assert!(!removed.ignored && removed.named_detectors.is_empty());
+    assert!(runtime.acknowledge(&stop[0], !removed.ignored));
     let unsub = runtime.reconcile(&disabled)?.remove(0);
     commands_tx.send(unsub.clone()).await?;
     let wire2 = text_message(&mut socket).await;
@@ -209,7 +347,10 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
             json!({"op":"unsubscribe","success":true,"req_id":wire2["req_id"]}).to_string(),
         ))
         .await?;
-    let TransportNotice::Acknowledged { request, accepted } = notice(&mut receiver).await else {
+    let TransportNotice::Acknowledged {
+        request, accepted, ..
+    } = notice(&mut receiver).await
+    else {
         panic!("no correlated unsubscribe ACK")
     };
     assert_eq!(request, unsub);
@@ -233,6 +374,20 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
     assert_eq!(reason, "shutdown");
     task.await??;
     assert!(runtime.end_session(MarketVenue::Bybit, session));
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::End {
+            key: key("BTCUSDT"),
+            session_id: session,
+        },
+    )?;
+    journal.finish()?;
+    let research_replay = replay_research(journal_path)?;
+    assert_eq!(
+        serde_json::to_value(research_replay.observations)?,
+        serde_json::to_value(finished.research_observations)?
+    );
     let segments = std::fs::read_dir(dir.path())?
         .filter_map(Result::ok)
         .map(|p| p.path())
@@ -240,7 +395,7 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
         .collect::<Vec<_>>();
     assert_eq!(segments.len(), 1);
     let raw = whales::read_segment(&segments[0])?;
-    assert_eq!(raw.len(), 9);
+    assert_eq!(raw.len(), 10);
     let replay = whales::replay(whales::ReplayInput {
         segments: segments.clone(),
     })?;
@@ -296,6 +451,7 @@ async fn ambiguous_ack_closes_socket_and_preserves_wire_evidence()
     let TransportNotice::Acknowledged {
         request: failed,
         accepted,
+        ..
     } = notice(&mut receiver).await
     else {
         panic!("false ACK not surfaced")
@@ -378,7 +534,10 @@ async fn per_instrument_ack_order_and_stale_control_are_isolated()
             json!({"op":"subscribe","success":true,"req_id":two["req_id"]}).to_string(),
         ))
         .await?;
-    let TransportNotice::Acknowledged { request, accepted } = notice(&mut receiver).await else {
+    let TransportNotice::Acknowledged {
+        request, accepted, ..
+    } = notice(&mut receiver).await
+    else {
         panic!("no eth ack")
     };
     assert_eq!(request, eth);
@@ -401,7 +560,10 @@ async fn per_instrument_ack_order_and_stale_control_are_isolated()
             json!({"op":"subscribe","success":true,"req_id":one["req_id"]}).to_string(),
         ))
         .await?;
-    let TransportNotice::Acknowledged { request, accepted } = notice(&mut receiver).await else {
+    let TransportNotice::Acknowledged {
+        request, accepted, ..
+    } = notice(&mut receiver).await
+    else {
         panic!("no btc ack")
     };
     assert_eq!(request, btc);
@@ -432,7 +594,10 @@ async fn per_instrument_ack_order_and_stale_control_are_isolated()
             json!({"op":"unsubscribe","success":true,"req_id":message["req_id"]}).to_string(),
         ))
         .await?;
-    let TransportNotice::Acknowledged { request, accepted } = notice(&mut receiver).await else {
+    let TransportNotice::Acknowledged {
+        request, accepted, ..
+    } = notice(&mut receiver).await
+    else {
         panic!("no unsubscribe ack")
     };
     assert_eq!(request, unsub);

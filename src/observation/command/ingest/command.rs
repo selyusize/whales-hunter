@@ -38,6 +38,10 @@ pub struct IngestResult {
     pub request_book_recovery: bool,
     pub request_trade_reconnect: bool,
     pub detectors: DetectorReadiness,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub named_detectors: std::collections::BTreeMap<String, DetectorReadiness>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profile_errors: std::collections::BTreeMap<String, String>,
     pub reason: Option<String>,
     pub research_observations: Vec<ResearchObservation>,
     pub research_late_trade: bool,

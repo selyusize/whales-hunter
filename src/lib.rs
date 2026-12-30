@@ -141,6 +141,7 @@ pub mod subscriptions {
         entity::subscription::{
             application::{Application, Confirmation, Operation, Request, SupportedProfiles},
             dto::{PutRequest, SubscriptionDto},
+            profile_catalog::ProfileCatalog,
             repository::{ConfirmRepository, Repository, SnapshotRepository},
             subscription::{Declaration, EventType, Principal, Spec},
         },

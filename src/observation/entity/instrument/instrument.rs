@@ -4,11 +4,11 @@ pub use crate::observation::entity::instrument_key::instrument_key::{
 use crate::observation::entity::{
     book::book::Book,
     market_event::market_event::{MarketEvent, MarketVenue, Trade},
-    research::research::ResearchState,
+    research::research::{Activation, MAX_NAMED_PROFILES, ResearchProfile, ResearchState},
     ticker::ticker::Ticker,
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 use time::OffsetDateTime;
@@ -26,6 +26,21 @@ pub enum Quality {
 }
 
 pub enum FeedInput {
+    ActivateProfile {
+        key: InstrumentKey,
+        session_id: Uuid,
+        name: String,
+        config: ResearchProfile,
+        activation_id: Uuid,
+        at: Instant,
+        received_ms: i64,
+    },
+    DeactivateProfile {
+        key: InstrumentKey,
+        session_id: Uuid,
+        name: String,
+        activation_id: Uuid,
+    },
     Event(Box<MarketEvent>),
     TimedEvent {
         event: Box<MarketEvent>,
@@ -96,7 +111,10 @@ pub(crate) struct InstrumentState {
     pub last_coinbase_trade_id: Option<u64>,
     pub trades: HashMap<TradeKey, (Trade, Option<OffsetDateTime>)>,
     pub trade_order: VecDeque<TradeKey>,
-    pub research: Option<ResearchState>,
+    pub research: BTreeMap<String, ResearchState>,
+    profile_definitions: HashMap<String, Vec<u8>>,
+    activation_ids: HashSet<Uuid>,
+    pub last_input_at: Option<Instant>,
 }
 
 impl InstrumentState {
@@ -125,7 +143,10 @@ impl InstrumentState {
             last_coinbase_trade_id: None,
             trades: HashMap::new(),
             trade_order: VecDeque::new(),
-            research: None,
+            research: BTreeMap::new(),
+            profile_definitions: HashMap::new(),
+            activation_ids: HashSet::new(),
+            last_input_at: None,
         }
     }
 
@@ -135,6 +156,8 @@ impl InstrumentState {
         self.explicit_session = false;
         self.transport_ready = false;
         self.gap(SourceChannel::All);
+        self.activation_ids.clear();
+        self.last_input_at = None;
         self.explicit_session = false;
         for quality in [
             &mut self.book_quality,
@@ -144,6 +167,63 @@ impl InstrumentState {
             &mut self.heartbeat_quality,
         ] {
             *quality = Quality::Connecting;
+        }
+    }
+
+    pub fn activate_profile(
+        &mut self,
+        key: &InstrumentKey,
+        name: String,
+        config: ResearchProfile,
+        activation: Activation,
+    ) -> Result<(bool, bool), crate::Error> {
+        if !self.explicit_session
+            || !self.transport_ready
+            || config.flow.key != *key
+            || !config.valid()
+            || !crate::observation::entity::subscription::subscription::topic_token(&name)
+            || activation.id.is_nil()
+        {
+            return Ok((false, false));
+        }
+        let definition = serde_json::to_vec(&config)?;
+        if self
+            .profile_definitions
+            .get(&name)
+            .is_some_and(|known| *known != definition)
+        {
+            return Ok((false, false));
+        }
+        if let Some(current) = self.research.get(&name) {
+            return Ok((current.activation == Some(activation), false));
+        }
+        if self.last_input_at.is_some_and(|last| activation.at < last)
+            || self.subscribed_at.is_none_or(|ack| activation.at < ack)
+            || (!self.profile_definitions.contains_key(&name)
+                && self.profile_definitions.len() >= MAX_NAMED_PROFILES)
+            || self.activation_ids.len() >= 4096
+            || !self.activation_ids.insert(activation.id)
+        {
+            return Ok((false, false));
+        }
+        self.profile_definitions.insert(name.clone(), definition);
+        self.last_input_at = Some(activation.at);
+        self.research
+            .insert(name, ResearchState::activate(config, activation));
+        Ok((true, true))
+    }
+
+    pub fn deactivate_profile(&mut self, name: &str, activation_id: Uuid) -> bool {
+        if self
+            .research
+            .get(name)
+            .and_then(|state| state.activation)
+            .is_some_and(|activation| activation.id == activation_id)
+        {
+            self.research.remove(name);
+            true
+        } else {
+            false
         }
     }
 
@@ -163,8 +243,11 @@ impl InstrumentState {
     }
 
     pub fn gap(&mut self, channel: SourceChannel) {
-        if let Some(research) = &mut self.research {
+        for research in self.research.values_mut() {
             research.gap(channel);
+        }
+        if channel == SourceChannel::All {
+            self.research.retain(|name, _| name.is_empty());
         }
         if channel == SourceChannel::All {
             self.transport_ready = false;

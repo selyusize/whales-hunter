@@ -13,6 +13,9 @@ pub enum TransportNotice {
     Acknowledged {
         request: Request,
         accepted: bool,
+        frame_sequence: u64,
+        received_at: time::OffsetDateTime,
+        at: Instant,
     },
     Data {
         key: InstrumentKey,

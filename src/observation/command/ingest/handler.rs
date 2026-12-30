@@ -9,14 +9,14 @@ use crate::{
                 TRADE_CACHE_LIMIT,
             },
             market_event::market_event::{MarketData, MarketVenue, UpdateKind},
-            research::research::{ResearchObservation, ResearchProfile, ResearchState},
+            research::research::{Activation, ResearchObservation, ResearchProfile, ResearchState},
             signal::signal::Detector,
         },
         service::{context, flow, impact},
     },
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -38,7 +38,13 @@ impl Handler {
             FeedInput::Event(event) | FeedInput::TimedEvent { event, .. } => {
                 (InstrumentKey::from(event.as_ref()), event.session_id)
             }
-            FeedInput::Begin { key, session_id }
+            FeedInput::ActivateProfile {
+                key, session_id, ..
+            }
+            | FeedInput::DeactivateProfile {
+                key, session_id, ..
+            }
+            | FeedInput::Begin { key, session_id }
             | FeedInput::Subscribed { key, session_id }
             | FeedInput::SubscribedAt {
                 key, session_id, ..
@@ -64,23 +70,25 @@ impl Handler {
             .entry(key.clone())
             .or_insert_with(|| {
                 let mut state = InstrumentState::new(session_id);
-                state.research = self
-                    .research_profiles
-                    .get(&key)
-                    .cloned()
-                    .map(ResearchState::new);
+                if let Some(profile) = self.research_profiles.get(&key) {
+                    state
+                        .research
+                        .insert(String::new(), ResearchState::new(profile.clone()));
+                }
                 Arc::new(Mutex::new(state))
             })
             .clone();
         drop(instruments);
         let mut guard = instrument.lock().map_err(|_| Error::Integrity)?;
         let state = &mut *guard;
-        let research_event = state.research.as_ref().and_then(|_| match &command.input {
-            FeedInput::Event(event) | FeedInput::TimedEvent { event, .. } => {
+        let research_event = match &command.input {
+            FeedInput::Event(event) | FeedInput::TimedEvent { event, .. }
+                if !state.research.is_empty() =>
+            {
                 Some(event.as_ref().clone())
             }
             _ => None,
-        });
+        };
         let research_received = research_event
             .as_ref()
             .and_then(|event| event.received_at)
@@ -89,19 +97,29 @@ impl Handler {
             FeedInput::TimedEvent { at, .. } | FeedInput::Tick { at, .. } => Some(*at),
             _ => None,
         };
-        let research_now = if state.session_id == session_id && !state.retired.contains(&session_id)
-        {
-            state.research.as_mut().and_then(|research| {
-                if research_event.is_some() && research_received.is_none() {
+        let mut research_now = BTreeMap::new();
+        if state.session_id == session_id && !state.retired.contains(&session_id) {
+            for (name, research) in &mut state.research {
+                if let Some(activation) = research.activation
+                    && (research_at.is_none_or(|at| at < activation.at)
+                        || research_received.is_some_and(|ms| ms < activation.received_ms))
+                {
+                    if research_event.is_some() {
+                        research.gap(SourceChannel::All);
+                    }
+                    continue;
+                }
+                let now = if research_event.is_some() && research_received.is_none() {
                     research.gap(SourceChannel::All);
                     None
                 } else {
                     research.clock(research_received, research_at)
+                };
+                if let Some(now) = now {
+                    research_now.insert(name.clone(), now);
                 }
-            })
-        } else {
-            None
-        };
+            }
+        }
         let before = (
             state.session_id,
             state.transport_ready,
@@ -115,10 +133,13 @@ impl Handler {
         let is_tick = matches!(&command.input, FeedInput::Tick { .. });
         let mut ignored = state.retired.contains(&session_id);
         let mut reason = None;
+        let mut profile_changed = false;
         if state.session_id != session_id && !ignored {
             if matches!(
                 command.input,
-                FeedInput::Gap { .. }
+                FeedInput::ActivateProfile { .. }
+                    | FeedInput::DeactivateProfile { .. }
+                    | FeedInput::Gap { .. }
                     | FeedInput::Subscribed { .. }
                     | FeedInput::SubscribedAt { .. }
                     | FeedInput::Tick { .. }
@@ -134,7 +155,45 @@ impl Handler {
             }
         }
         if !ignored {
+            if let Some(at) = match &command.input {
+                FeedInput::TimedEvent { at, .. }
+                | FeedInput::Tick { at, .. }
+                | FeedInput::SubscribedAt { at, .. }
+                | FeedInput::BookResubscribed { at, .. } => Some(*at),
+                _ => None,
+            } {
+                state.last_input_at = Some(state.last_input_at.map_or(at, |last| last.max(at)));
+            }
             match command.input {
+                FeedInput::ActivateProfile {
+                    name,
+                    config,
+                    activation_id,
+                    at,
+                    received_ms,
+                    ..
+                } => {
+                    let (accepted, changed) = state.activate_profile(
+                        &key,
+                        name,
+                        config,
+                        Activation {
+                            id: activation_id,
+                            at,
+                            received_ms,
+                        },
+                    )?;
+                    ignored = !accepted;
+                    profile_changed = changed;
+                }
+                FeedInput::DeactivateProfile {
+                    name,
+                    activation_id,
+                    ..
+                } => {
+                    profile_changed = state.deactivate_profile(&name, activation_id);
+                    ignored = !profile_changed;
+                }
                 FeedInput::Begin { .. } => {
                     state.explicit_session = true;
                 }
@@ -378,10 +437,15 @@ impl Handler {
             );
         let mut research_observations = Vec::new();
         let mut research_late_trade = false;
-        if !ignored
-            && let Some(research) = state.research.as_mut()
-            && let Some(now) = research_now
-        {
+        let mut profile_errors = BTreeMap::new();
+        let source_valid = reason.is_none();
+        for (name, research) in &mut state.research {
+            if ignored {
+                break;
+            }
+            let Some(now) = research_now.get(name).copied() else {
+                continue;
+            };
             if key.venue == MarketVenue::Bybit
                 && state.transport_ready
                 && matches!(
@@ -391,9 +455,7 @@ impl Handler {
             {
                 research.context.liquidations_ready(now);
             }
-            if reason.is_none()
-                && let Some(event) = research_event.as_ref()
-            {
+            if source_valid && let Some(event) = research_event.as_ref() {
                 match &event.data {
                     MarketData::Book(update) if state.book_quality == Quality::Ready => {
                         if update.update_kind == UpdateKind::Snapshot && update.update_id == Some(1)
@@ -461,11 +523,23 @@ impl Handler {
                     .any(|signal| signal.detector == Detector::Net)
                     .then(|| impact::impact_assessment(&window, &research.books));
                 research_observations.push(ResearchObservation {
-                    id: ResearchObservation::identity(
-                        &research.config,
-                        state.session_id,
-                        window.start_ms(),
-                    )?,
+                    id: if let Some(activation) = research.activation {
+                        ResearchObservation::named_identity(
+                            &research.config,
+                            state.session_id,
+                            name,
+                            activation.id,
+                            window.start_ms(),
+                        )?
+                    } else {
+                        ResearchObservation::identity(
+                            &research.config,
+                            state.session_id,
+                            window.start_ms(),
+                        )?
+                    },
+                    profile_name: research.activation.map(|_| name.clone()),
+                    activation_id: research.activation.map(|activation| activation.id),
                     key: key.clone(),
                     window_start_ms: window.start_ms(),
                     signals,
@@ -476,22 +550,30 @@ impl Handler {
                 });
             }
             if flow_usable
-                && reason.is_none()
-                && let Some(event) = research_event
-                && let MarketData::Trade(trade) = event.data
+                && source_valid
+                && let Some(event) = research_event.as_ref()
+                && let MarketData::Trade(trade) = &event.data
             {
-                match research.accept(trade, now) {
-                    Ok(late) => research_late_trade = late,
+                match research.accept(trade.clone(), now) {
+                    Ok(late) => research_late_trade |= late,
                     Err(error) => {
-                        reason = Some(error.to_string());
+                        if name.is_empty() {
+                            reason = Some(error.to_string());
+                        } else {
+                            profile_errors.insert(name.clone(), error.to_string());
+                        }
                         research.gap(SourceChannel::Trades);
                     }
                 }
             }
         }
         let mut detectors = DetectorReadiness::default();
-        if let Some(research) = &state.research {
-            detectors.profile_configured = true;
+        let mut named_detectors = BTreeMap::new();
+        for (name, research) in &state.research {
+            let mut ready = DetectorReadiness {
+                profile_configured: true,
+                ..Default::default()
+            };
             if flow_usable
                 && research
                     .last_received_ms
@@ -500,19 +582,24 @@ impl Handler {
                 let positive = |value: Option<rust_decimal::Decimal>| {
                     value.is_some_and(|value| value > rust_decimal::Decimal::ZERO)
                 };
-                detectors.single_eligible = positive(research.config.flow.single);
-                detectors.net_eligible = positive(research.config.flow.net);
-                detectors.impact_eligible = detectors.net_eligible
+                ready.single_eligible = positive(research.config.flow.single);
+                ready.net_eligible = positive(research.config.flow.net);
+                ready.impact_eligible = ready.net_eligible
                     && state.book_quality == Quality::Ready
                     && research.books.has_time()
                     && research.config.tick_size.is_some();
+            }
+            if name.is_empty() {
+                detectors = ready;
+            } else {
+                named_detectors.insert(name.clone(), ready);
             }
         }
         Ok(IngestResult {
             key,
             session_id: state.session_id,
             ignored,
-            changed: before != after,
+            changed: before != after || profile_changed,
             transport_ready: state.transport_ready,
             book: state.book.state().cloned(),
             ticker: state.ticker.state().cloned(),
@@ -526,6 +613,8 @@ impl Handler {
             request_book_recovery,
             request_trade_reconnect,
             detectors,
+            named_detectors,
+            profile_errors,
             reason,
             research_observations,
             research_late_trade,

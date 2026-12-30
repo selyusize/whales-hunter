@@ -419,3 +419,54 @@ fn application_waits_for_both_instruments_and_rejects_stale_profile_ack() {
         EventType::FlowBurst
     ));
 }
+
+#[test]
+fn actual_catalog_only_advertises_valid_configured_detectors()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rust_decimal::Decimal;
+    use whales::{FlowProfile, ResearchProfile, subscriptions::ProfileCatalog};
+    let config = ResearchProfile {
+        flow: FlowProfile {
+            key: InstrumentKey {
+                venue: MarketVenue::Bybit,
+                market: MarketKind::LinearPerpetual,
+                symbol: "BTCUSDT".into(),
+            },
+            duration_ms: 1000,
+            step_ms: 1000,
+            trained_until_ms: 0,
+            available_at_ms: 0,
+            single: Some(Decimal::from(100)),
+            net: None,
+        },
+        tick_size: Some(Decimal::ONE),
+    };
+    let instrument = config.flow.key.clone();
+    let catalog = ProfileCatalog::new(vec![("single-v1".into(), config.clone())])?;
+    assert_eq!(
+        catalog.supported()[&(instrument.clone(), "single-v1".into())],
+        BTreeSet::from([EventType::LargeTrade])
+    );
+    assert!(catalog.get(&instrument, "other").is_none());
+    assert_eq!(
+        catalog.get(&instrument, "single-v1").unwrap().flow.single,
+        config.flow.single
+    );
+    assert!(
+        ProfileCatalog::new(vec![
+            ("single-v1".into(), config.clone()),
+            ("single-v1".into(), config.clone())
+        ])
+        .is_err()
+    );
+    let mut invalid = config.clone();
+    invalid.flow.step_ms = 250;
+    assert!(ProfileCatalog::new(vec![("invalid".into(), invalid)]).is_err());
+    let mut empty = config.clone();
+    empty.flow.single = None;
+    assert!(ProfileCatalog::new(vec![("empty".into(), empty)]).is_err());
+    let mut unknown = config;
+    unknown.flow.key.symbol = "NOT-A-MARKET".into();
+    assert!(ProfileCatalog::new(vec![("unknown".into(), unknown)]).is_err());
+    Ok(())
+}

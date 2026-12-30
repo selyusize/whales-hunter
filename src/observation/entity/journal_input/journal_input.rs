@@ -4,6 +4,7 @@ use crate::{
         instrument::instrument::FeedInput,
         instrument_key::instrument_key::{InstrumentKey, SourceChannel},
         market_event::market_event::{MarketEvent, MarketVenue},
+        research::research::ResearchProfile,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,21 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapturedInput {
+    ActivateProfile {
+        key: InstrumentKey,
+        session_id: Uuid,
+        name: String,
+        config: ResearchProfile,
+        activation_id: Uuid,
+        offset_ns: u64,
+        received_ms: i64,
+    },
+    DeactivateProfile {
+        key: InstrumentKey,
+        session_id: Uuid,
+        name: String,
+        activation_id: Uuid,
+    },
     Event {
         event: Box<MarketEvent>,
     },
@@ -69,6 +85,34 @@ impl CapturedInput {
             .map_err(|_| Error::Integrity)
         };
         Ok(match input {
+            FeedInput::ActivateProfile {
+                key,
+                session_id,
+                name,
+                config,
+                activation_id,
+                at,
+                received_ms,
+            } => Self::ActivateProfile {
+                key: key.clone(),
+                session_id: *session_id,
+                name: name.clone(),
+                config: config.clone(),
+                activation_id: *activation_id,
+                offset_ns: offset(*at)?,
+                received_ms: *received_ms,
+            },
+            FeedInput::DeactivateProfile {
+                key,
+                session_id,
+                name,
+                activation_id,
+            } => Self::DeactivateProfile {
+                key: key.clone(),
+                session_id: *session_id,
+                name: name.clone(),
+                activation_id: *activation_id,
+            },
             FeedInput::Event(event) => Self::Event {
                 event: event.clone(),
             },
@@ -136,7 +180,13 @@ impl CapturedInput {
             Self::Event { event } | Self::TimedEvent { event, .. } => {
                 (event.venue, event.session_id)
             }
-            Self::Begin { key, session_id }
+            Self::ActivateProfile {
+                key, session_id, ..
+            }
+            | Self::DeactivateProfile {
+                key, session_id, ..
+            }
+            | Self::Begin { key, session_id }
             | Self::Subscribed { key, session_id }
             | Self::SubscribedAt {
                 key, session_id, ..
@@ -169,6 +219,34 @@ impl CapturedInput {
                 .ok_or(Error::Integrity)
         };
         Ok(match self {
+            Self::ActivateProfile {
+                key,
+                session_id,
+                name,
+                config,
+                activation_id,
+                offset_ns,
+                received_ms,
+            } => FeedInput::ActivateProfile {
+                key,
+                session_id,
+                name,
+                config,
+                activation_id,
+                at: instant(offset_ns)?,
+                received_ms,
+            },
+            Self::DeactivateProfile {
+                key,
+                session_id,
+                name,
+                activation_id,
+            } => FeedInput::DeactivateProfile {
+                key,
+                session_id,
+                name,
+                activation_id,
+            },
             Self::Event { event } => FeedInput::Event(event),
             Self::TimedEvent { event, offset_ns } => FeedInput::TimedEvent {
                 event,

@@ -483,3 +483,275 @@ fn legacy_journal_verifies_original_impact_digest() -> Result<(), Box<dyn std::e
     );
     Ok(())
 }
+
+#[test]
+fn named_profiles_share_source_but_keep_independent_windows_and_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("named.ndjson");
+    let low = profile();
+    let mut high = low.clone();
+    high.flow.single = Some(Decimal::from(1000));
+    high.flow.net = Some(Decimal::from(1000));
+    let key = low.flow.key.clone();
+    let origin = Instant::now();
+    let session = Uuid::nil();
+    let first = Uuid::from_u128(1);
+    let second = Uuid::from_u128(2);
+    let restart = Uuid::from_u128(3);
+    let listener = IngestListener::new(Arc::new(IngestHandler::default()));
+    let mut journal = JournalWriter::create(&path, vec![], 1_000_000, origin)?;
+    let start =
+        |name: &str, config: ResearchProfile, activation_id, ms: i64| FeedInput::ActivateProfile {
+            key: key.clone(),
+            session_id: session,
+            name: name.into(),
+            config,
+            activation_id,
+            at: origin + Duration::from_millis(ms as u64),
+            received_ms: ms,
+        };
+    let stop = |name: &str, activation_id| FeedInput::DeactivateProfile {
+        key: key.clone(),
+        session_id: session,
+        name: name.into(),
+        activation_id,
+    };
+    let tick = |ms| FeedInput::Tick {
+        key: key.clone(),
+        session_id: session,
+        at: origin + Duration::from_millis(ms),
+    };
+    let mut live = Vec::new();
+    for input in [
+        FeedInput::Begin {
+            key: key.clone(),
+            session_id: session,
+        },
+        FeedInput::SubscribedAt {
+            key: key.clone(),
+            session_id: session,
+            at: origin,
+        },
+        event(session, origin, 100, 100, 1, Side::Buy, 10000),
+        event(session, origin, 1200, 1200, 2, Side::Buy, 10000),
+        tick(1200),
+        start("low", low.clone(), first, 1300),
+        start("high", high.clone(), second, 1300),
+        event(session, origin, 1500, 1500, 3, Side::Buy, 10000),
+        event(session, origin, 2100, 2100, 4, Side::Buy, 200),
+        start("low", low.clone(), first, 1300),
+        tick(3800),
+        event(session, origin, 4100, 4100, 5, Side::Buy, 2000),
+        stop("low", first),
+        tick(5800),
+        start("low", low.clone(), restart, 5900),
+        event(session, origin, 6100, 6100, 6, Side::Buy, 2000),
+        event(session, origin, 7100, 7100, 7, Side::Buy, 2000),
+        stop("low", first),
+        tick(8800),
+    ] {
+        live.extend(journal_input(&mut journal, &listener, input)?.research_observations);
+    }
+    let low_obs: Vec<_> = live
+        .iter()
+        .filter(|o| o.profile_name.as_deref() == Some("low"))
+        .collect();
+    let high_obs: Vec<_> = live
+        .iter()
+        .filter(|o| o.profile_name.as_deref() == Some("high"))
+        .collect();
+    assert_eq!(
+        low_obs
+            .iter()
+            .map(|o| o.window_start_ms)
+            .collect::<Vec<_>>(),
+        vec![2000, 7000]
+    );
+    assert_eq!(low_obs[0].activation_id, Some(first));
+    assert_eq!(low_obs[1].activation_id, Some(restart));
+    assert_ne!(low_obs[0].id, low_obs[1].id);
+    assert_eq!(
+        high_obs
+            .iter()
+            .map(|o| o.window_start_ms)
+            .collect::<Vec<_>>(),
+        vec![4000, 6000, 7000]
+    );
+    assert_ne!(low_obs[1].id, high_obs[2].id);
+    journal.finish()?;
+    assert_eq!(
+        serde_json::to_value(replay_research(path)?.observations)?,
+        serde_json::to_value(live)?
+    );
+    Ok(())
+}
+
+#[test]
+fn profile_lifecycle_rejects_stale_conflicting_commands_and_missing_timing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("lifecycle.ndjson");
+    let config = profile();
+    let key = config.flow.key.clone();
+    let session = Uuid::from_u128(10);
+    let next = Uuid::from_u128(11);
+    let activation = Uuid::from_u128(1);
+    let origin = Instant::now();
+    let listener = IngestListener::new(Arc::new(IngestHandler::default()));
+    let mut journal = JournalWriter::create(&path, vec![], 1_000_000, origin)?;
+    let start =
+        |session_id, config: ResearchProfile, activation_id, ms: i64| FeedInput::ActivateProfile {
+            key: key.clone(),
+            session_id,
+            name: "profile".into(),
+            config,
+            activation_id,
+            at: origin + Duration::from_millis(ms as u64),
+            received_ms: ms,
+        };
+    let tick = |session_id, ms| FeedInput::Tick {
+        key: key.clone(),
+        session_id,
+        at: origin + Duration::from_millis(ms),
+    };
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            start(session, config.clone(), activation, 0)
+        )?
+        .ignored
+    );
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::Begin {
+            key: key.clone(),
+            session_id: session,
+        },
+    )?;
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::SubscribedAt {
+            key: key.clone(),
+            session_id: session,
+            at: origin,
+        },
+    )?;
+    assert!(
+        !journal_input(
+            &mut journal,
+            &listener,
+            start(session, config.clone(), activation, 10)
+        )?
+        .ignored
+    );
+    let mut invalid = config.clone();
+    invalid.flow.step_ms = 250;
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            start(session, invalid, Uuid::from_u128(2), 20)
+        )?
+        .ignored
+    );
+    let mut changed = config.clone();
+    changed.flow.net = Some(Decimal::from(200));
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            start(session, changed.clone(), activation, 10)
+        )?
+        .ignored
+    );
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            start(next, config.clone(), Uuid::from_u128(2), 20)
+        )?
+        .ignored
+    );
+    journal_input(
+        &mut journal,
+        &listener,
+        event(session, origin, 100, 100, 1, Side::Buy, 200),
+    )?;
+    journal_input(
+        &mut journal,
+        &listener,
+        event(session, origin, 1100, 1100, 2, Side::Buy, 200),
+    )?;
+    let FeedInput::TimedEvent { event: untimed, .. } =
+        event(session, origin, 1500, 1500, 3, Side::Buy, 200)
+    else {
+        unreachable!()
+    };
+    let result = journal_input(&mut journal, &listener, FeedInput::Event(untimed))?;
+    assert!(!result.named_detectors["profile"].single_eligible);
+    assert!(
+        journal_input(&mut journal, &listener, tick(session, 2800))?
+            .research_observations
+            .is_empty()
+    );
+    let stopped = journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::Gap {
+            key: key.clone(),
+            session_id: session,
+            channel: SourceChannel::All,
+        },
+    )?;
+    assert!(stopped.named_detectors.is_empty());
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            start(session, config.clone(), activation, 2900)
+        )?
+        .ignored
+    );
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::Begin {
+            key: key.clone(),
+            session_id: next,
+        },
+    )?;
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::SubscribedAt {
+            key: key.clone(),
+            session_id: next,
+            at: origin + Duration::from_secs(3),
+        },
+    )?;
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            start(next, changed, Uuid::from_u128(2), 3010)
+        )?
+        .ignored
+    );
+    assert!(
+        !journal_input(
+            &mut journal,
+            &listener,
+            start(next, config, Uuid::from_u128(2), 3010)
+        )?
+        .ignored
+    );
+    let status = journal_input(&mut journal, &listener, tick(next, 4000))?;
+    assert!(!status.named_detectors["profile"].single_eligible);
+    journal.finish()?;
+    assert!(replay_research(path)?.observations.is_empty());
+    Ok(())
+}

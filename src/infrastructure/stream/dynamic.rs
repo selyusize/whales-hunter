@@ -98,7 +98,13 @@ pub async fn run_bybit_transport(
                         Response::Stale => {}
                         Response::Ack { request, accepted } => {
                             if notify
-                                .try_send(TransportNotice::Acknowledged { request, accepted })
+                                .try_send(TransportNotice::Acknowledged {
+                                    request,
+                                    accepted,
+                                    frame_sequence: frame.sequence,
+                                    received_at: frame.received_at,
+                                    at,
+                                })
                                 .is_err()
                             {
                                 failure = Some("control_notice");

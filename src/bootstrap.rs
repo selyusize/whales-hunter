@@ -290,16 +290,7 @@ fn profile_map(
 ) -> Result<std::collections::HashMap<crate::InstrumentKey, crate::ResearchProfile>, Error> {
     let mut profiles = std::collections::HashMap::new();
     for entry in configurations {
-        if entry.flow.duration_ms != 1000
-            || entry.flow.step_ms != 1000
-            || entry.flow.available_at_ms < entry.flow.trained_until_ms
-            || entry.flow.trained_until_ms.rem_euclid(86_400_000) != 0
-            || entry.flow.key.symbol.is_empty()
-            || entry
-                .tick_size
-                .is_some_and(|tick| tick <= rust_decimal::Decimal::ZERO)
-            || profiles.insert(entry.flow.key.clone(), entry).is_some()
-        {
+        if !entry.valid() || profiles.insert(entry.flow.key.clone(), entry).is_some() {
             return Err(Error::Config(
                 "Некорректный исследовательский профиль".into(),
             ));
@@ -324,6 +315,13 @@ pub struct JournalTransition {
     pub request_book_recovery: bool,
     pub request_trade_reconnect: bool,
     pub detectors: crate::observation::command::ingest::command::DetectorReadiness,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub named_detectors: std::collections::BTreeMap<
+        String,
+        crate::observation::command::ingest::command::DetectorReadiness,
+    >,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profile_errors: std::collections::BTreeMap<String, String>,
     pub late_trade: bool,
     pub reason: Option<String>,
 }
@@ -452,11 +450,13 @@ pub fn replay_research_with_archives(
             {
                 return Err(Error::Capacity);
             }
-            let detectors_changed = detector_states.insert(result.key.clone(), result.detectors)
-                != Some(result.detectors);
+            let readiness = (result.detectors, result.named_detectors.clone());
+            let detectors_changed =
+                detector_states.insert(result.key.clone(), readiness.clone()) != Some(readiness);
             if result.changed
                 || detectors_changed
                 || result.reason.is_some()
+                || !result.profile_errors.is_empty()
                 || result.request_book_recovery
                 || result.request_trade_reconnect
                 || result.research_late_trade
@@ -479,6 +479,8 @@ pub fn replay_research_with_archives(
                     request_book_recovery: result.request_book_recovery,
                     request_trade_reconnect: result.request_trade_reconnect,
                     detectors: result.detectors,
+                    named_detectors: result.named_detectors,
+                    profile_errors: result.profile_errors,
                     late_trade: result.research_late_trade,
                     reason: result.reason,
                 });
