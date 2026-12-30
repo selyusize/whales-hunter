@@ -755,3 +755,135 @@ fn profile_lifecycle_rejects_stale_conflicting_commands_and_missing_timing()
     assert!(replay_research(path)?.observations.is_empty());
     Ok(())
 }
+
+#[test]
+fn same_socket_subscription_boundary_rewarms_and_rejects_old_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("generation.ndjson");
+    let config = profile();
+    let key = config.flow.key.clone();
+    let origin = Instant::now();
+    let session = Uuid::from_u128(10);
+    let listener = IngestListener::new(Arc::new(IngestHandler::default()));
+    let mut journal = JournalWriter::create(&path, vec![], 1_000_000, origin)?;
+    let boundary = |subscribe, seq, ms: u64| FeedInput::SubscriptionBoundary {
+        key: key.clone(),
+        session_id: session,
+        request_id: Uuid::from_u128(seq as u128),
+        subscribe,
+        frame_sequence: seq,
+        received_at: OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(ms as i64),
+        at: origin + Duration::from_millis(ms),
+    };
+    let tick = |ms| FeedInput::Tick {
+        key: key.clone(),
+        session_id: session,
+        at: origin + Duration::from_millis(ms),
+    };
+    let start = |id, ms: i64| FeedInput::ActivateProfile {
+        key: key.clone(),
+        session_id: session,
+        name: "flow".into(),
+        config: config.clone(),
+        activation_id: Uuid::from_u128(id),
+        at: origin + Duration::from_millis(ms as u64),
+        received_ms: ms,
+    };
+    assert_eq!(
+        journal_input(&mut journal, &listener, boundary(true, 10, 0))?.trades_quality,
+        whales::Quality::WarmingUp
+    );
+    journal_input(&mut journal, &listener, start(1, 1))?;
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            event(session, origin, 50, 50, 9, Side::Buy, 10000)
+        )?
+        .ignored
+    );
+    assert_eq!(
+        journal_input(
+            &mut journal,
+            &listener,
+            event(session, origin, 100, 100, 11, Side::Buy, 10000)
+        )?
+        .trades_quality,
+        whales::Quality::WarmingUp
+    );
+    journal_input(
+        &mut journal,
+        &listener,
+        event(session, origin, 1100, 1100, 12, Side::Buy, 10000),
+    )?;
+    assert_eq!(
+        journal_input(&mut journal, &listener, tick(1200))?.trades_quality,
+        whales::Quality::Ready
+    );
+    journal_input(
+        &mut journal,
+        &listener,
+        event(session, origin, 2100, 2100, 13, Side::Buy, 10000),
+    )?;
+    assert!(
+        journal_input(&mut journal, &listener, boundary(false, 14, 2200))?
+            .named_detectors
+            .is_empty()
+    );
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            event(session, origin, 2300, 2300, 15, Side::Buy, 10000)
+        )?
+        .ignored
+    );
+    let next = journal_input(&mut journal, &listener, boundary(true, 20, 2400))?;
+    assert!(next.transport_ready);
+    assert_eq!(next.trades_quality, whales::Quality::WarmingUp);
+    assert!(next.book.is_none() && next.ticker.is_none());
+    assert!(journal_input(&mut journal, &listener, boundary(false, 14, 2450))?.ignored);
+    journal_input(&mut journal, &listener, start(2, 2500))?;
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            event(session, origin, 2600, 2600, 13, Side::Buy, 10000)
+        )?
+        .ignored
+    );
+    journal_input(
+        &mut journal,
+        &listener,
+        event(session, origin, 2700, 2700, 21, Side::Buy, 10000),
+    )?;
+    assert_eq!(
+        journal_input(&mut journal, &listener, tick(3800))?.trades_quality,
+        whales::Quality::WarmingUp
+    );
+    journal_input(
+        &mut journal,
+        &listener,
+        event(session, origin, 3900, 3900, 22, Side::Buy, 10000),
+    )?;
+    assert_eq!(
+        journal_input(&mut journal, &listener, tick(4000))?.trades_quality,
+        whales::Quality::Ready
+    );
+    journal_input(
+        &mut journal,
+        &listener,
+        event(session, origin, 4100, 4100, 23, Side::Buy, 200),
+    )?;
+    let observation = journal_input(&mut journal, &listener, tick(5800))?.research_observations;
+    assert_eq!(observation.len(), 1);
+    assert_eq!(observation[0].window_start_ms, 4000);
+    assert_eq!(observation[0].activation_id, Some(Uuid::from_u128(2)));
+    journal.finish()?;
+    assert_eq!(
+        serde_json::to_value(replay_research(path)?.observations)?,
+        serde_json::to_value(observation)?
+    );
+    Ok(())
+}

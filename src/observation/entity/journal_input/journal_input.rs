@@ -14,6 +14,15 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapturedInput {
+    SubscriptionBoundary {
+        key: InstrumentKey,
+        session_id: Uuid,
+        request_id: Uuid,
+        subscribe: bool,
+        frame_sequence: u64,
+        received_at: time::OffsetDateTime,
+        offset_ns: u64,
+    },
     ActivateProfile {
         key: InstrumentKey,
         session_id: Uuid,
@@ -85,6 +94,23 @@ impl CapturedInput {
             .map_err(|_| Error::Integrity)
         };
         Ok(match input {
+            FeedInput::SubscriptionBoundary {
+                key,
+                session_id,
+                request_id,
+                subscribe,
+                frame_sequence,
+                received_at,
+                at,
+            } => Self::SubscriptionBoundary {
+                key: key.clone(),
+                session_id: *session_id,
+                request_id: *request_id,
+                subscribe: *subscribe,
+                frame_sequence: *frame_sequence,
+                received_at: *received_at,
+                offset_ns: offset(*at)?,
+            },
             FeedInput::ActivateProfile {
                 key,
                 session_id,
@@ -180,7 +206,10 @@ impl CapturedInput {
             Self::Event { event } | Self::TimedEvent { event, .. } => {
                 (event.venue, event.session_id)
             }
-            Self::ActivateProfile {
+            Self::SubscriptionBoundary {
+                key, session_id, ..
+            }
+            | Self::ActivateProfile {
                 key, session_id, ..
             }
             | Self::DeactivateProfile {
@@ -219,6 +248,23 @@ impl CapturedInput {
                 .ok_or(Error::Integrity)
         };
         Ok(match self {
+            Self::SubscriptionBoundary {
+                key,
+                session_id,
+                request_id,
+                subscribe,
+                frame_sequence,
+                received_at,
+                offset_ns,
+            } => FeedInput::SubscriptionBoundary {
+                key,
+                session_id,
+                request_id,
+                subscribe,
+                frame_sequence,
+                received_at,
+                at: instant(offset_ns)?,
+            },
             Self::ActivateProfile {
                 key,
                 session_id,

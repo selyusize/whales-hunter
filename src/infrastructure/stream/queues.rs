@@ -29,7 +29,8 @@ fn key(input: &FeedInput) -> InstrumentKey {
         FeedInput::Event(event) | FeedInput::TimedEvent { event, .. } => {
             InstrumentKey::from(event.as_ref())
         }
-        FeedInput::ActivateProfile { key, .. }
+        FeedInput::SubscriptionBoundary { key, .. }
+        | FeedInput::ActivateProfile { key, .. }
         | FeedInput::DeactivateProfile { key, .. }
         | FeedInput::Begin { key, .. }
         | FeedInput::Subscribed { key, .. }

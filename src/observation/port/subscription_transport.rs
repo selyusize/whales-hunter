@@ -17,6 +17,10 @@ pub enum TransportNotice {
         received_at: time::OffsetDateTime,
         at: Instant,
     },
+    Tick {
+        session: Uuid,
+        at: Instant,
+    },
     Data {
         key: InstrumentKey,
         session: Uuid,

@@ -715,3 +715,31 @@ pub async fn serve_api() -> Result<(), Error> {
         .await?;
     Ok(())
 }
+
+pub async fn run_bybit_application(
+    config: crate::RecorderConfig,
+    catalog: crate::observation::entity::subscription::profile_catalog::ProfileCatalog,
+    snapshots: tokio::sync::mpsc::Receiver<
+        Vec<crate::observation::entity::subscription::subscription::Declaration>,
+    >,
+    journal: crate::JournalWriter,
+    notices: tokio::sync::mpsc::Sender<
+        crate::event_register::subscription_runtime::ApplicationNotice,
+    >,
+) -> Result<(), Error> {
+    use crate::{
+        listener::observation::apply_subscription::handler::Listener,
+        observation::{
+            command::apply_subscriptions::handler::Handler,
+            entity::subscription::application::Application,
+        },
+    };
+    let supported = catalog
+        .supported()
+        .into_iter()
+        .filter(|((key, _), _)| key.venue == crate::MarketVenue::Bybit)
+        .collect();
+    let listener = Listener::new(Handler::new(Application::new(supported), catalog));
+    crate::event_register::subscription_runtime::run(config, listener, snapshots, journal, notices)
+        .await
+}

@@ -26,6 +26,15 @@ pub enum Quality {
 }
 
 pub enum FeedInput {
+    SubscriptionBoundary {
+        key: InstrumentKey,
+        session_id: Uuid,
+        request_id: Uuid,
+        subscribe: bool,
+        frame_sequence: u64,
+        received_at: OffsetDateTime,
+        at: Instant,
+    },
     ActivateProfile {
         key: InstrumentKey,
         session_id: Uuid,
@@ -115,6 +124,8 @@ pub(crate) struct InstrumentState {
     profile_definitions: HashMap<String, Vec<u8>>,
     activation_ids: HashSet<Uuid>,
     pub last_input_at: Option<Instant>,
+    pub dynamic_boundary: Option<(u64, Instant)>,
+    pub dynamic_generation: Option<Uuid>,
 }
 
 impl InstrumentState {
@@ -147,6 +158,8 @@ impl InstrumentState {
             profile_definitions: HashMap::new(),
             activation_ids: HashSet::new(),
             last_input_at: None,
+            dynamic_boundary: None,
+            dynamic_generation: None,
         }
     }
 
@@ -158,6 +171,7 @@ impl InstrumentState {
         self.gap(SourceChannel::All);
         self.activation_ids.clear();
         self.last_input_at = None;
+        self.dynamic_boundary = None;
         self.explicit_session = false;
         for quality in [
             &mut self.book_quality,
@@ -168,6 +182,45 @@ impl InstrumentState {
         ] {
             *quality = Quality::Connecting;
         }
+    }
+
+    pub fn subscription_boundary(
+        &mut self,
+        request_id: Uuid,
+        subscribe: bool,
+        frame_sequence: u64,
+        at: Instant,
+    ) -> bool {
+        if request_id.is_nil()
+            || frame_sequence == 0
+            || self
+                .dynamic_boundary
+                .is_some_and(|(sequence, _)| frame_sequence <= sequence)
+            || self.last_input_at.is_some_and(|previous| at < previous)
+            || subscribe == self.dynamic_generation.is_some()
+            || (subscribe && self.transport_ready)
+        {
+            return false;
+        }
+        self.gap(SourceChannel::All);
+        self.dynamic_boundary = Some((frame_sequence, at));
+        self.last_input_at = Some(at);
+        if subscribe {
+            self.dynamic_generation = Some(request_id);
+            for quality in [
+                &mut self.book_quality,
+                &mut self.trades_quality,
+                &mut self.ticker_quality,
+                &mut self.liquidation_quality,
+                &mut self.heartbeat_quality,
+            ] {
+                *quality = Quality::Connecting;
+            }
+            self.trade_warmup_required = true;
+            self.subscribed_at = Some(at);
+            self.subscribed();
+        }
+        true
     }
 
     pub fn activate_profile(
@@ -251,6 +304,7 @@ impl InstrumentState {
         }
         if channel == SourceChannel::All {
             self.transport_ready = false;
+            self.dynamic_generation = None;
             self.explicit_session = true;
             self.subscribed_at = None;
             self.last_seen.clear();

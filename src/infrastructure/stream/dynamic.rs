@@ -1,4 +1,5 @@
 use super::{Event, Input, Status, session};
+pub use crate::observation::port::subscription_transport::TransportNotice;
 use crate::{
     Error, RecorderConfig, Venue,
     infrastructure::{
@@ -9,9 +10,7 @@ use crate::{
             socket,
         },
     },
-    observation::{
-        entity::subscription::application::Request, port::subscription_transport::TransportNotice,
-    },
+    observation::entity::subscription::application::Request,
 };
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -19,9 +18,18 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 pub async fn run_bybit_transport(
+    config: RecorderConfig,
+    controls: mpsc::Receiver<Request>,
+    notices: mpsc::Sender<TransportNotice>,
+) -> Result<(), Error> {
+    run(config, controls, notices, false).await
+}
+
+pub(crate) async fn run(
     mut config: RecorderConfig,
     controls: mpsc::Receiver<Request>,
     notices: mpsc::Sender<TransportNotice>,
+    ticks: bool,
 ) -> Result<(), Error> {
     if !matches!(config.venue, Venue::Bybit) {
         return Err(Error::Config("Bybit transport requires Bybit venue".into()));
@@ -84,6 +92,15 @@ pub async fn run_bybit_transport(
                             failure = Some("control_notice");
                         } else if control.expired(at) {
                             failure = Some("subscription_timeout");
+                        } else if ticks
+                            && notify
+                                .try_send(TransportNotice::Tick {
+                                    session: session_id,
+                                    at,
+                                })
+                                .is_err()
+                        {
+                            failure = Some("control_notice");
                         }
                     }
                     None

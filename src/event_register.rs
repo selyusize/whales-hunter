@@ -1,3 +1,4 @@
+pub mod subscription_runtime;
 use crate::InstrumentKey;
 use crate::{
     Error, FeedInput, IngestResult, RecorderConfig,

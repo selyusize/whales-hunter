@@ -131,6 +131,8 @@ pub mod delivery {
 }
 
 pub mod subscriptions {
+    pub use crate::bootstrap::run_bybit_application;
+    pub use crate::event_register::subscription_runtime::ApplicationNotice;
     pub use crate::infrastructure::persistence::observation::subscription_repository::{
         MemoryRepository, PostgresApplicationRepository, PostgresSubscriptionRepository,
     };

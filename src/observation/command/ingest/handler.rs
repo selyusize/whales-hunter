@@ -38,7 +38,10 @@ impl Handler {
             FeedInput::Event(event) | FeedInput::TimedEvent { event, .. } => {
                 (InstrumentKey::from(event.as_ref()), event.session_id)
             }
-            FeedInput::ActivateProfile {
+            FeedInput::SubscriptionBoundary {
+                key, session_id, ..
+            }
+            | FeedInput::ActivateProfile {
                 key, session_id, ..
             }
             | FeedInput::DeactivateProfile {
@@ -81,6 +84,22 @@ impl Handler {
         drop(instruments);
         let mut guard = instrument.lock().map_err(|_| Error::Integrity)?;
         let state = &mut *guard;
+        let rejected_dynamic_input =
+            state
+                .dynamic_boundary
+                .is_some_and(|(sequence, boundary)| match &command.input {
+                    FeedInput::TimedEvent { event, at } => {
+                        state.dynamic_generation.is_none()
+                            || event.session_id != state.session_id
+                            || event.frame_sequence <= sequence
+                            || *at < boundary
+                    }
+                    FeedInput::Event(_)
+                    | FeedInput::Subscribed { .. }
+                    | FeedInput::SubscribedAt { .. } => true,
+                    FeedInput::Tick { at, .. } => *at < boundary,
+                    _ => false,
+                });
         let research_event = match &command.input {
             FeedInput::Event(event) | FeedInput::TimedEvent { event, .. }
                 if !state.research.is_empty() =>
@@ -98,7 +117,10 @@ impl Handler {
             _ => None,
         };
         let mut research_now = BTreeMap::new();
-        if state.session_id == session_id && !state.retired.contains(&session_id) {
+        if state.session_id == session_id
+            && !state.retired.contains(&session_id)
+            && !rejected_dynamic_input
+        {
             for (name, research) in &mut state.research {
                 if let Some(activation) = research.activation
                     && (research_at.is_none_or(|at| at < activation.at)
@@ -131,13 +153,16 @@ impl Handler {
         );
         let was_book_ready = state.book_quality == Quality::Ready;
         let is_tick = matches!(&command.input, FeedInput::Tick { .. });
-        let mut ignored = state.retired.contains(&session_id);
+        let mut ignored = state.retired.contains(&session_id) || rejected_dynamic_input;
         let mut reason = None;
         let mut profile_changed = false;
         if state.session_id != session_id && !ignored {
             if matches!(
                 command.input,
-                FeedInput::ActivateProfile { .. }
+                FeedInput::SubscriptionBoundary {
+                    subscribe: false,
+                    ..
+                } | FeedInput::ActivateProfile { .. }
                     | FeedInput::DeactivateProfile { .. }
                     | FeedInput::Gap { .. }
                     | FeedInput::Subscribed { .. }
@@ -149,7 +174,14 @@ impl Handler {
             ) {
                 ignored = true;
             } else {
-                let explicit = matches!(command.input, FeedInput::Begin { .. });
+                let explicit = matches!(
+                    command.input,
+                    FeedInput::Begin { .. }
+                        | FeedInput::SubscriptionBoundary {
+                            subscribe: true,
+                            ..
+                        }
+                );
                 state.begin(session_id);
                 state.trade_warmup_required = explicit;
             }
@@ -165,6 +197,28 @@ impl Handler {
                 state.last_input_at = Some(state.last_input_at.map_or(at, |last| last.max(at)));
             }
             match command.input {
+                FeedInput::SubscriptionBoundary {
+                    request_id,
+                    subscribe,
+                    frame_sequence,
+                    received_at,
+                    at,
+                    ..
+                } => {
+                    ignored = received_at.offset() != time::UtcOffset::UTC
+                        || !state.subscription_boundary(request_id, subscribe, frame_sequence, at);
+                    if !ignored {
+                        profile_changed = true;
+                        reason = Some(
+                            if subscribe {
+                                "Подписка подтверждена"
+                            } else {
+                                "Отписка подтверждена"
+                            }
+                            .into(),
+                        );
+                    }
+                }
                 FeedInput::ActivateProfile {
                     name,
                     config,
