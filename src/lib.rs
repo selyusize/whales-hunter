@@ -111,3 +111,16 @@ pub use bootstrap::{
 };
 pub use event_register::journal_input;
 pub use infrastructure::journal::writer::JournalWriter;
+
+pub mod delivery {
+    pub use crate::observation::command::{
+        publish_pending::{command::Command as PublishCommand, handler::Handler as PublishHandler},
+        save_with_outbox::{command::Command as SaveCommand, handler::Handler as SaveHandler},
+    };
+    pub use crate::observation::entity::delivery_signal::{
+        delivery_signal::*,
+        repository::{PreparedEvent, Repository},
+    };
+    pub use crate::observation::error::{DeliveryError, RepositoryError};
+    pub use crate::observation::port::publisher::Publisher;
+}

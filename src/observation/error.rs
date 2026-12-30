@@ -1,0 +1,25 @@
+#[derive(Debug, thiserror::Error)]
+pub enum RepositoryError {
+    #[error("Запись не найдена")]
+    NotFound,
+    #[error("Повтор ID с другим содержимым")]
+    Conflict,
+    #[error("Хранилище недоступно: {0}")]
+    Unavailable(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DeliveryError {
+    #[error("Публикация из воспроизведения запрещена")]
+    Replay,
+    #[error("Тип предназначен только для теневого подписчика")]
+    ShadowOnly,
+    #[error("Некорректное событие: {0}")]
+    Invalid(&'static str),
+    #[error("Несовместимый JSON события: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Ошибка outbox: {0}")]
+    Repository(#[from] RepositoryError),
+    #[error("Ошибка брокера: {0}")]
+    Broker(String),
+}
