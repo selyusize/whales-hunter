@@ -185,9 +185,11 @@ fn rejects_missing_fields_without_losing_recorded_order() -> Result<(), Box<dyn 
             packet(&[trade(2, "100.01")]),
         ],
     )?;
-    let report = replay(ReplayInput {
-        segments: vec![path],
-    })?;
+    let input = || ReplayInput {
+        segments: vec![path.clone()],
+    };
+    let report = replay(input())?;
+    assert_eq!(report, replay(input())?);
     assert!(matches!(
         report.entries.as_slice(),
         [
@@ -235,5 +237,121 @@ fn cli_replays_without_exchange_credentials() -> Result<(), Box<dyn std::error::
     assert_eq!(report["entries"][0]["event"]["quote"], "USDT");
     assert_eq!(report["entries"][0]["event"]["data"]["block_trade"], false);
     assert_eq!(report["duplicate_trades"], 0);
+    Ok(())
+}
+
+const CSV: &str = "timestamp,symbol,side,size,price,trdMatchID,extra
+1797724800.0001,BTCUSDT,Buy,1,60000,a,x
+1797724800.9999,BTCUSDT,Buy,0.5,80000,b,x
+1797724800.9999,BTCUSDT,Sell,1,25000,c,x
+1797724801,BTCUSDT,Sell,2,50000,d,x
+1797724802,BTCUSDT,Buy,1,99999.999999,e,x
+1797724803,BTCUSDT,Buy,1,100000,f,x
+1797724803,BTCUSDT,Sell,1,25000.000001,g,x
+";
+
+fn replay_files(paths: &[&Path]) -> std::io::Result<std::process::Output> {
+    std::process::Command::new(env!("CARGO_BIN_EXE_whales"))
+        .env_clear()
+        .arg("replay")
+        .args(paths)
+        .output()
+}
+
+#[test]
+fn csv_replay_is_trade_only_and_uses_exact_utc_seconds() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("BTCUSDT2026-12-20.csv");
+    std::fs::write(&path, CSV)?;
+    let output = replay_files(&[&path])?;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["missing"], json!(["received_at", "BT", "orderbook"]));
+    let day = &report["days"][0];
+    assert_eq!(day["p999_trade"], "100000");
+    assert_eq!(day["rows"], 7);
+    assert_eq!(day["large_trades"], 2);
+    assert_eq!(day["qualifying_seconds"], 2);
+    assert_eq!(day["missed_seconds"], 1);
+    assert_eq!(day["sha256"], hex::encode(Sha256::digest(CSV.as_bytes())));
+    assert_eq!(output.stdout, replay_files(&[&path])?.stdout);
+    for mode in ["--latency", "--detector-c", "--detector-d"] {
+        assert!(!replay_files(&[Path::new(mode), &path])?.status.success());
+    }
+    Ok(())
+}
+
+#[test]
+fn csv_rejects_bad_rows_and_mixed_sources() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("BTCUSDT2026-12-20.csv");
+    for invalid in [
+        CSV.replace(",b,", ",a,"),
+        CSV.replace("BTCUSDT", "ETHUSDT"),
+        CSV.replace("1797724801", "1797811200"),
+        CSV.replace("trdMatchID", "unknown"),
+        CSV.replace("60000", "-1"),
+        CSV.replace("1797724801,BTC", "1797724800.9998,BTC"),
+        CSV.replace("1,60000", "2,79228162514264337593543950335"),
+        CSV.replace("1,60000", "0.9,0.0000000000000000000000000001"),
+        CSV.replace("Buy", "Unknown"),
+        CSV.lines().next().ok_or("нет заголовка")?.to_owned(),
+    ] {
+        std::fs::write(&path, invalid)?;
+        let output = replay_files(&[&path])?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+    std::fs::write(&path, CSV)?;
+    assert!(!replay_files(&[&path, &path])?.status.success());
+    assert!(
+        !replay_files(&[&segment(dir.path(), &[packet(&[trade(1, "100")])])?, &path])?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+fn gzip_pilot_uses_previous_day_and_half_open_cooldown() -> Result<(), Box<dyn std::error::Error>> {
+    use flate2::{Compression, write::GzEncoder};
+    let dir = tempfile::tempdir()?;
+    let train = dir.path().join("BTCUSDT2026-12-20.csv");
+    let test = dir.path().join("BTCUSDT2026-12-21.csv.gz");
+    let header = "timestamp,symbol,side,size,price,trdMatchID\n";
+    let mut history = header.to_string();
+    for i in 0..87 {
+        history.push_str(&format!("{},BTCUSDT,Buy,1,100,{i}\n", 1797724800 + i));
+    }
+    std::fs::write(&train, history)?;
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    gzip.write_all(header.as_bytes())?;
+    for (i, side, size, price) in [
+        (0, "Buy", "1", "100"),
+        (5, "Buy", "2", "101"),
+        (30, "Sell", "1", "101"),
+        (36, "Sell", "0.1", "102"),
+        (86394, "Buy", "2", "103"),
+    ] {
+        writeln!(gzip, "{},BTCUSDT,{side},{size},{price},{i}", 1797811200 + i)?;
+    }
+    let bytes = gzip.finish()?;
+    std::fs::write(&test, &bytes)?;
+    let output = replay_files(&[&train, &test])?;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        report["days"][1]["sha256"],
+        hex::encode(Sha256::digest(&bytes))
+    );
+    for method in ["single", "net"] {
+        let row = &report["pilots"][0][method];
+        assert_eq!(row["threshold"], "100");
+        assert_eq!(row["episodes"], 2);
+        assert_eq!(row["with_flow"], 1);
+        assert_eq!(row["against_flow"], 1);
+    }
+    std::fs::write(&test, &bytes[..bytes.len() - 1])?;
+    assert!(!replay_files(&[&train, &test])?.status.success());
     Ok(())
 }

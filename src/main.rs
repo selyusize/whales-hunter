@@ -1,12 +1,28 @@
 #[tokio::main]
 async fn main() -> Result<(), whales::Error> {
     if std::env::args().nth(1).as_deref() == Some("replay") {
-        let segments = std::env::args_os()
+        let segments: Vec<_> = std::env::args_os()
             .skip(2)
             .map(std::path::PathBuf::from)
             .collect();
-        let report = whales::replay(whales::ReplayInput { segments })?;
-        serde_json::to_writer(std::io::stdout().lock(), &report)?;
+        if segments
+            .iter()
+            .any(|path| path.as_os_str().as_encoded_bytes().starts_with(b"--"))
+        {
+            return Err(whales::Error::Config(
+                "replay принимает только пути. Для CSV доступен только анализ сделок A/B".into(),
+            ));
+        }
+        if segments.iter().any(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "csv" || ext == "gz")
+        }) {
+            let report = whales::replay_csv(segments)?;
+            serde_json::to_writer(std::io::stdout().lock(), &report)?;
+        } else {
+            let report = whales::replay(whales::ReplayInput { segments })?;
+            serde_json::to_writer(std::io::stdout().lock(), &report)?;
+        }
         println!();
         return Ok(());
     }

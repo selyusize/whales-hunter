@@ -99,7 +99,7 @@ fn update_kind(value: Option<&str>) -> Result<UpdateKind, DecodeError> {
     }
 }
 
-fn positive(value: &str) -> Result<Decimal, DecodeError> {
+pub(super) fn positive(value: &str) -> Result<Decimal, DecodeError> {
     let value = Decimal::from_str_exact(value)?;
     if value <= Decimal::ZERO {
         return Err(DecodeError::Invalid("price/qty"));

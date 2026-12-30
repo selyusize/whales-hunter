@@ -93,3 +93,8 @@ pub fn replay(input: crate::ReplayInput) -> Result<crate::ReplayReport, Error> {
     let handler = crate::observation::command::replay::handler::Handler::new(&source);
     crate::cli::replay::replay(input, &handler)
 }
+
+pub fn replay_csv(archives: Vec<PathBuf>) -> Result<crate::CsvReport, Error> {
+    use crate::observation::command::replay_csv::{command::Command, handler::Handler};
+    Handler::new(&infrastructure::bybit::trades_csv::BybitCsv).handle(Command { archives })
+}

@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.97"
 
 [dependencies]
+csv = "1"
+flate2 = "1"
 futures-util = "0.3"
 hex = "0.4.3"
 nix = { version = "0.31", features = ["fs"] }
