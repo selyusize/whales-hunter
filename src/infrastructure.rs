@@ -5,4 +5,6 @@ pub(crate) mod coinbase;
 pub(crate) mod decode;
 pub(crate) mod hyperliquid;
 pub(crate) mod journal;
+pub(crate) mod messaging;
+pub(crate) mod persistence;
 pub(crate) mod stream;

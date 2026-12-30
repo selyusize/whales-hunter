@@ -113,6 +113,10 @@ pub use event_register::journal_input;
 pub use infrastructure::journal::writer::JournalWriter;
 
 pub mod delivery {
+    pub use crate::infrastructure::messaging::publisher::{
+        JetStreamPublisher, OPERATIONAL_STREAM, SHADOW_STREAM,
+    };
+    pub use crate::infrastructure::persistence::observation::signal_repository::PostgresRepository;
     pub use crate::observation::command::{
         publish_pending::{command::Command as PublishCommand, handler::Handler as PublishHandler},
         save_with_outbox::{command::Command as SaveCommand, handler::Handler as SaveHandler},

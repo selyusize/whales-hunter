@@ -406,10 +406,38 @@ pub enum Mode {
     Replay,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Audience {
     Operational,
     Shadow,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignalSnapshot {
+    pub audience: Audience,
+    pub trace_id: String,
+    #[serde(with = "utc_time")]
+    pub occurred_at: OffsetDateTime,
+    #[serde(with = "utc_time")]
+    pub received_at: OffsetDateTime,
+    pub payload: Payload,
+}
+
+impl TryFrom<SignalSnapshot> for Signal {
+    type Error = DeliveryError;
+
+    fn try_from(value: SignalSnapshot) -> Result<Self, Self::Error> {
+        Self::new(
+            Mode::Live,
+            value.audience,
+            value.trace_id,
+            value.occurred_at,
+            value.received_at,
+            value.payload,
+        )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -586,6 +614,16 @@ impl Signal {
             received_at,
             payload,
         })
+    }
+
+    pub(crate) fn snapshot(&self) -> SignalSnapshot {
+        SignalSnapshot {
+            audience: self.audience,
+            trace_id: self.trace_id.clone(),
+            occurred_at: self.occurred_at,
+            received_at: self.received_at,
+            payload: self.payload.clone(),
+        }
     }
 
     pub fn id(&self) -> &str {

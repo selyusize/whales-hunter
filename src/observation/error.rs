@@ -4,6 +4,10 @@ pub enum RepositoryError {
     NotFound,
     #[error("Повтор ID с другим содержимым")]
     Conflict,
+    #[error("Повреждённая запись: {0}")]
+    Corrupt(String),
+    #[error("Запись отклонена: {0}")]
+    Rejected(&'static str),
     #[error("Хранилище недоступно: {0}")]
     Unavailable(String),
 }
