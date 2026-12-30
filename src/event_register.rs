@@ -17,6 +17,12 @@ pub async fn record(config: RecorderConfig, listener: Arc<Listener>) -> Result<(
                 "Состояние источника изменилось"
             );
         }
+        for observation in &result.research_observations {
+            tracing::info!(observation=%serde_json::to_string(observation)?, "Исследовательское наблюдение");
+        }
+        if result.research_late_trade {
+            tracing::info!(venue=?result.key.venue, symbol=%result.key.symbol, "Поздняя сделка сохранена в исходном архиве");
+        }
         Ok(result.request_book_recovery.then_some(result.key.symbol))
     });
     stream::run_with_sink(config, Some(sink)).await

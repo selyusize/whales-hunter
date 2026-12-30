@@ -1,0 +1,150 @@
+use crate::{
+    Error,
+    observation::entity::{
+        book_history::book_history::BookHistory,
+        context_history::context_history::{Context, ContextHistory},
+        impact::impact::ImpactAssessment,
+        instrument_key::instrument_key::{InstrumentKey, SourceChannel},
+        market_event::market_event::Trade,
+        profile::profile::Profile,
+        signal::signal::Signal,
+        window::window::Window,
+    },
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, time::Instant};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ResearchProfile {
+    pub flow: Profile,
+    pub tick_size: Option<Decimal>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResearchObservation {
+    pub key: InstrumentKey,
+    pub window_start_ms: i64,
+    pub signals: Vec<Signal>,
+    pub impact: Option<ImpactAssessment>,
+    pub context: Context,
+}
+
+pub(crate) struct ResearchState {
+    pub config: ResearchProfile,
+    pub books: BookHistory,
+    pub context: ContextHistory,
+    pub last_received_ms: Option<i64>,
+    anchor: Option<(Instant, i64)>,
+    ready_since: Option<i64>,
+    windows: BTreeMap<i64, Window>,
+}
+
+impl ResearchState {
+    pub fn new(config: ResearchProfile) -> Self {
+        Self {
+            books: BookHistory::new(config.flow.key.clone(), config.tick_size),
+            context: ContextHistory::new(config.flow.key.clone()),
+            config,
+            last_received_ms: None,
+            anchor: None,
+            ready_since: None,
+            windows: BTreeMap::new(),
+        }
+    }
+
+    pub fn clock(&mut self, received_ms: Option<i64>, at: Option<Instant>) -> Option<i64> {
+        let now = match (received_ms, at, self.anchor) {
+            (Some(now), _, _) => now,
+            (None, Some(at), Some((anchor, ms))) => {
+                let elapsed = i64::try_from(at.checked_duration_since(anchor)?.as_millis()).ok()?;
+                ms.checked_add(elapsed)?
+            }
+            _ => return None,
+        };
+        if self.last_received_ms.is_some_and(|last| last > now) {
+            self.gap(SourceChannel::All);
+            self.anchor = None;
+            return None;
+        }
+        self.last_received_ms = Some(now);
+        if let (Some(ms), Some(at)) = (received_ms, at) {
+            self.anchor = Some((at, ms));
+        }
+        Some(now)
+    }
+
+    pub fn gap(&mut self, channel: SourceChannel) {
+        if matches!(
+            channel,
+            SourceChannel::All | SourceChannel::Trades | SourceChannel::Heartbeat
+        ) {
+            self.ready_since = None;
+            self.windows.clear();
+        }
+        if let Some(at) = self.last_received_ms {
+            if matches!(channel, SourceChannel::All | SourceChannel::Book) {
+                self.books.gap(at);
+            }
+            if matches!(channel, SourceChannel::All | SourceChannel::Ticker) {
+                self.context.ticker_gap(at);
+            }
+            if matches!(channel, SourceChannel::All | SourceChannel::Liquidations) {
+                self.context.liquidation_gap(at);
+            }
+        }
+        if channel == SourceChannel::All {
+            self.anchor = None;
+        }
+    }
+
+    pub fn advance(&mut self, now: i64, usable: bool) -> Vec<Window> {
+        if !usable {
+            self.gap(SourceChannel::Trades);
+            return Vec::new();
+        }
+        self.ready_since.get_or_insert(now);
+        let mut closed = Vec::new();
+        while self
+            .windows
+            .first_key_value()
+            .is_some_and(|(start, _)| start.saturating_add(1750) <= now)
+        {
+            if let Some((_, mut window)) = self.windows.pop_first() {
+                window.advance(now);
+                closed.push(window);
+            }
+        }
+        closed
+    }
+
+    pub fn accept(&mut self, trade: Trade, received_ms: i64) -> Result<bool, Error> {
+        let start = trade
+            .executed_at_ms
+            .div_euclid(1000)
+            .checked_mul(1000)
+            .ok_or(Error::Integrity)?;
+        if received_ms >= start.saturating_add(1750) {
+            return Ok(true);
+        }
+        if self.ready_since.is_none_or(|ready| start < ready)
+            || start < self.config.flow.available_at_ms
+            || start >= self.config.flow.trained_until_ms.saturating_add(86_400_000)
+            || trade.executed_at_ms > received_ms.saturating_add(2000)
+        {
+            return Ok(false);
+        }
+        let window = match self.windows.entry(start) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Window::new(
+                self.config.flow.key.clone(),
+                start,
+                1000,
+                750,
+                1000,
+            )?),
+        };
+        window.accept(trade, Some(received_ms))?;
+        Ok(false)
+    }
+}

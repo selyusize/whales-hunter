@@ -1,6 +1,10 @@
+pub use crate::observation::entity::instrument_key::instrument_key::{
+    InstrumentKey, SourceChannel,
+};
 use crate::observation::entity::{
     book::book::Book,
-    market_event::market_event::{MarketEvent, MarketKind, MarketVenue, Trade},
+    market_event::market_event::{MarketEvent, MarketVenue, Trade},
+    research::research::ResearchState,
     ticker::ticker::Ticker,
 };
 use std::{
@@ -10,23 +14,6 @@ use std::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-pub struct InstrumentKey {
-    pub venue: MarketVenue,
-    pub market: MarketKind,
-    pub symbol: String,
-}
-
-impl From<&MarketEvent> for InstrumentKey {
-    fn from(event: &MarketEvent) -> Self {
-        Self {
-            venue: event.venue,
-            market: event.market,
-            symbol: event.symbol.clone(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Quality {
     Connecting,
@@ -35,16 +22,6 @@ pub enum Quality {
     Degraded,
     Recovering,
     Stale,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum SourceChannel {
-    All,
-    Trades,
-    Book,
-    Ticker,
-    Liquidations,
-    Heartbeat,
 }
 
 pub enum FeedInput {
@@ -115,6 +92,7 @@ pub(crate) struct InstrumentState {
     pub last_coinbase_trade_id: Option<u64>,
     pub trades: HashMap<TradeKey, (Trade, Option<OffsetDateTime>)>,
     pub trade_order: VecDeque<TradeKey>,
+    pub research: Option<ResearchState>,
 }
 
 impl InstrumentState {
@@ -140,6 +118,7 @@ impl InstrumentState {
             last_coinbase_trade_id: None,
             trades: HashMap::new(),
             trade_order: VecDeque::new(),
+            research: None,
         }
     }
 
@@ -177,6 +156,9 @@ impl InstrumentState {
     }
 
     pub fn gap(&mut self, channel: SourceChannel) {
+        if let Some(research) = &mut self.research {
+            research.gap(channel);
+        }
         if channel == SourceChannel::All {
             self.transport_ready = false;
             self.explicit_session = true;

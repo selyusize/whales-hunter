@@ -1,7 +1,7 @@
 use crate::{
     Error,
     observation::entity::{
-        instrument::instrument::InstrumentKey,
+        instrument_key::instrument_key::InstrumentKey,
         market_event::market_event::{MarketVenue, Side, Trade},
     },
 };
@@ -202,6 +202,9 @@ impl Window {
     }
     pub(crate) fn totals(&self) -> &FlowTotals {
         &self.totals
+    }
+    pub fn trades(&self) -> impl Iterator<Item = &Trade> {
+        self.seen.values()
     }
     pub fn corrections(self) -> Vec<Correction> {
         self.corrections

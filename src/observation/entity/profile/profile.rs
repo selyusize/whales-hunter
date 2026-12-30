@@ -1,4 +1,4 @@
-use crate::observation::entity::instrument::instrument::InstrumentKey;
+use crate::observation::entity::instrument_key::instrument_key::InstrumentKey;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 

@@ -73,3 +73,13 @@ pub use bootstrap::compare_flow;
 pub use observation::command::compare_flow::command::{
     Command as CompareFlowRun, Report as CompareFlowReport,
 };
+
+pub use observation::entity::book_history::book_history::BookHistory;
+pub use observation::entity::context_history::context_history::{
+    Context, ContextHistory, ContextMissing, ContextValue,
+};
+pub use observation::entity::impact::impact::{Impact, ImpactAssessment, ImpactMissing};
+pub use observation::service::context::context_at;
+pub use observation::service::impact::{impact_assessment, measure};
+
+pub use observation::entity::research::research::{ResearchObservation, ResearchProfile};

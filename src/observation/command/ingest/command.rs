@@ -2,6 +2,7 @@ pub use crate::observation::entity::instrument::instrument::FeedInput;
 use crate::observation::entity::{
     book::book::BookState,
     instrument::instrument::{InstrumentKey, Quality},
+    research::research::ResearchObservation,
     ticker::ticker::TickerState,
 };
 use uuid::Uuid;
@@ -28,4 +29,6 @@ pub struct IngestResult {
     pub book_usable: bool,
     pub request_book_recovery: bool,
     pub reason: Option<String>,
+    pub research_observations: Vec<ResearchObservation>,
+    pub research_late_trade: bool,
 }

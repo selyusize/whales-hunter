@@ -69,7 +69,30 @@ pub async fn run() -> Result<(), Error> {
     let (stop, shutdown) = watch::channel(false);
     let mut tasks = JoinSet::new();
     let mut states = Vec::new();
-    let ingest = Arc::new(crate::observation::command::ingest::handler::Handler::default());
+    let mut profiles = std::collections::HashMap::new();
+    if let Some(path) = std::env::var_os("WHALES_RESEARCH_PROFILES") {
+        let configurations: Vec<crate::ResearchProfile> =
+            serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
+        for entry in configurations {
+            if entry.flow.duration_ms != 1000
+                || entry.flow.step_ms != 1000
+                || entry.flow.available_at_ms < entry.flow.trained_until_ms
+                || entry.flow.trained_until_ms.rem_euclid(86_400_000) != 0
+                || entry.flow.key.symbol.is_empty()
+                || entry
+                    .tick_size
+                    .is_some_and(|tick| tick <= rust_decimal::Decimal::ZERO)
+                || profiles.insert(entry.flow.key.clone(), entry).is_some()
+            {
+                return Err(Error::Config(
+                    "Некорректный исследовательский профиль".into(),
+                ));
+            }
+        }
+    }
+    let ingest = Arc::new(crate::observation::command::ingest::handler::Handler::new(
+        profiles,
+    ));
     let listener =
         Arc::new(crate::listener::observation::receive_frame::handler::Listener::new(ingest));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

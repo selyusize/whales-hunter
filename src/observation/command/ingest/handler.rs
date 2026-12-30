@@ -1,11 +1,18 @@
 use super::command::{Command, IngestResult};
 use crate::{
     Error,
-    observation::entity::{
-        instrument::instrument::{
-            FeedInput, InstrumentKey, InstrumentState, Quality, SourceChannel, TRADE_CACHE_LIMIT,
+    observation::{
+        entity::{
+            context_history::context_history::ContextValue,
+            instrument::instrument::{
+                FeedInput, InstrumentKey, InstrumentState, Quality, SourceChannel,
+                TRADE_CACHE_LIMIT,
+            },
+            market_event::market_event::{MarketData, MarketVenue, UpdateKind},
+            research::research::{ResearchObservation, ResearchProfile, ResearchState},
+            signal::signal::Detector,
         },
-        market_event::market_event::{MarketData, MarketVenue, UpdateKind},
+        service::{context, flow, impact},
     },
 };
 use std::{collections::HashMap, sync::Mutex};
@@ -13,9 +20,16 @@ use std::{collections::HashMap, sync::Mutex};
 #[derive(Default)]
 pub struct Handler {
     instruments: Mutex<HashMap<InstrumentKey, InstrumentState>>,
+    research_profiles: HashMap<InstrumentKey, ResearchProfile>,
 }
 
 impl Handler {
+    pub fn new(research_profiles: HashMap<InstrumentKey, ResearchProfile>) -> Self {
+        Self {
+            instruments: Mutex::default(),
+            research_profiles,
+        }
+    }
     pub fn handle(&self, command: Command) -> Result<IngestResult, Error> {
         let (key, session_id) = match &command.input {
             FeedInput::Event(event) | FeedInput::TimedEvent { event, .. } => {
@@ -43,9 +57,42 @@ impl Handler {
             _ => None,
         };
         let mut instruments = self.instruments.lock().map_err(|_| Error::Integrity)?;
-        let state = instruments
-            .entry(key.clone())
-            .or_insert_with(|| InstrumentState::new(session_id));
+        let state = instruments.entry(key.clone()).or_insert_with(|| {
+            let mut state = InstrumentState::new(session_id);
+            state.research = self
+                .research_profiles
+                .get(&key)
+                .cloned()
+                .map(ResearchState::new);
+            state
+        });
+        let research_event = state.research.as_ref().and_then(|_| match &command.input {
+            FeedInput::Event(event) | FeedInput::TimedEvent { event, .. } => {
+                Some(event.as_ref().clone())
+            }
+            _ => None,
+        });
+        let research_received = research_event
+            .as_ref()
+            .and_then(|event| event.received_at)
+            .and_then(|at| i64::try_from(at.unix_timestamp_nanos().div_euclid(1_000_000)).ok());
+        let research_at = match &command.input {
+            FeedInput::TimedEvent { at, .. } | FeedInput::Tick { at, .. } => Some(*at),
+            _ => None,
+        };
+        let research_now = if state.session_id == session_id && !state.retired.contains(&session_id)
+        {
+            state.research.as_mut().and_then(|research| {
+                if research_event.is_some() && research_received.is_none() {
+                    research.gap(SourceChannel::All);
+                    None
+                } else {
+                    research.clock(research_received, research_at)
+                }
+            })
+        } else {
+            None
+        };
         let before = (
             state.session_id,
             state.transport_ready,
@@ -281,6 +328,105 @@ impl Handler {
                 state.book_quality,
                 Quality::Degraded | Quality::Recovering | Quality::Stale
             );
+        let mut research_observations = Vec::new();
+        let mut research_late_trade = false;
+        if !ignored
+            && let Some(research) = state.research.as_mut()
+            && let Some(now) = research_now
+        {
+            if key.venue == MarketVenue::Bybit
+                && state.transport_ready
+                && matches!(
+                    state.liquidation_quality,
+                    Quality::WarmingUp | Quality::Ready
+                )
+            {
+                research.context.liquidations_ready(now);
+            }
+            if reason.is_none()
+                && let Some(event) = research_event.as_ref()
+            {
+                match &event.data {
+                    MarketData::Book(update) if state.book_quality == Quality::Ready => {
+                        if update.update_kind == UpdateKind::Snapshot && update.update_id == Some(1)
+                        {
+                            research.books.gap(now);
+                        }
+                        if let Some((exchange, book)) = update
+                            .engine_time_ms
+                            .or(event.exchange_time_ms)
+                            .zip(state.book.state())
+                        {
+                            if research.books.record(exchange, now, book.clone()).is_err() {
+                                research.books.gap(now);
+                            }
+                        } else {
+                            research.books.gap(now);
+                        }
+                    }
+                    MarketData::Ticker(update) if state.ticker_quality == Quality::Ready => {
+                        if let Some(exchange) = event.exchange_time_ms {
+                            for (field, value) in [
+                                (ContextValue::Mark, update.mark_price),
+                                (ContextValue::Index, update.index_price),
+                                (ContextValue::OpenInterest, update.open_interest),
+                            ] {
+                                if let Some(value) = value
+                                    && research
+                                        .context
+                                        .record_value(field, exchange, now, value)
+                                        .is_err()
+                                {
+                                    research.context.ticker_gap(now);
+                                }
+                            }
+                        } else {
+                            research.context.ticker_gap(now);
+                        }
+                    }
+                    MarketData::Liquidation(value)
+                        if state.liquidation_quality == Quality::Ready =>
+                    {
+                        let _ = research.context.record_liquidation(
+                            value.executed_at_ms,
+                            now,
+                            value.clone(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            for window in research.advance(now, flow_usable) {
+                let signals = flow::detect(&window, &research.config.flow);
+                if signals.is_empty() {
+                    continue;
+                }
+                let assessment = signals
+                    .iter()
+                    .any(|signal| signal.detector == Detector::Net)
+                    .then(|| impact::impact_assessment(&window, &research.books));
+                research_observations.push(ResearchObservation {
+                    key: key.clone(),
+                    window_start_ms: window.start_ms(),
+                    signals,
+                    impact: assessment,
+                    context: context::context_at(now, &research.context),
+                });
+            }
+            if flow_usable
+                && reason.is_none()
+                && let Some(event) = research_event
+                && let MarketData::Trade(trade) = event.data
+            {
+                match research.accept(trade, now) {
+                    Ok(late) => research_late_trade = late,
+                    Err(error) => {
+                        reason = Some(error.to_string());
+                        research.gap(SourceChannel::Trades);
+                    }
+                }
+            }
+        }
         Ok(IngestResult {
             key,
             session_id: state.session_id,
@@ -298,6 +444,8 @@ impl Handler {
             book_usable: flow_usable && state.book_quality == Quality::Ready,
             request_book_recovery,
             reason,
+            research_observations,
+            research_late_trade,
         })
     }
 }
