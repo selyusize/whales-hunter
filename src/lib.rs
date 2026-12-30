@@ -4,7 +4,9 @@ mod config;
 mod infrastructure;
 mod observation;
 
-pub use bootstrap::{replay, replay_csv, run};
+pub use bootstrap::{
+    audit_history, list_history, replay, replay_csv, replay_history, run, sync_history,
+};
 pub use config::{RecorderConfig, Venue, health_path};
 pub use infrastructure::archive::writer::RawFrame;
 pub use infrastructure::{archive::reader::read_segment, bybit::socket::record};
@@ -14,6 +16,8 @@ pub use observation::entity::market_event::market_event::*;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Ошибка хранилища истории: {0}")]
+    Storage(#[from] StorageError),
     #[error("Ошибка архива сделок: {0}")]
     Archive(String),
     #[error("Ошибка архива")]
@@ -33,3 +37,9 @@ pub enum Error {
     #[error("Ошибка обхода каталога")]
     Directory(#[from] walkdir::Error),
 }
+
+pub use infrastructure::archive::{
+    local::Local,
+    sync::{HistorySync, SyncReport},
+};
+pub use observation::port::history_storage::{HistoryStorage, Metadata, StorageError};

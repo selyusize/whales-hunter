@@ -1,8 +1,7 @@
-use super::writer::{Manifest, RawFrame};
+use super::{manifest::Manifest, writer::RawFrame};
 use crate::Error;
-use sha2::{Digest, Sha256};
+
 use std::{
-    fs::File,
     io::{BufRead, BufReader},
     path::Path,
 };
@@ -17,13 +16,28 @@ pub fn read_segment(path: &Path) -> Result<Vec<RawFrame>, Error> {
 }
 
 pub(crate) fn read_verified_segment(path: &Path) -> Result<VerifiedSegment, Error> {
-    let manifest: Manifest = serde_json::from_reader(File::open(path.with_extension("json"))?)?;
-    let mut digest = Sha256::new();
-    std::io::copy(&mut File::open(path)?, &mut digest)?;
-    if hex::encode(digest.finalize()) != manifest.sha256 {
+    let raw = std::fs::read(path.with_extension("json"))?;
+    let data = std::fs::read(path)?;
+    let manifest: Manifest = serde_json::from_slice(&raw)?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(Error::Integrity)?;
+    let key = if manifest.version == 0 {
+        format!("live/{filename}")
+    } else {
+        manifest.key
+    };
+    if !path.ends_with(&key) && key != format!("live/{filename}") {
         return Err(Error::Integrity);
     }
-    let stream = zstd::Decoder::new(File::open(path)?)?;
+    let manifest = Manifest::parse(&raw, &key, data.len() as u64).map_err(|_| Error::Integrity)?;
+    decode_segment(manifest, &data)
+}
+
+pub(super) fn decode_segment(manifest: Manifest, data: &[u8]) -> Result<VerifiedSegment, Error> {
+    manifest.verify(data).map_err(|_| Error::Integrity)?;
+    let stream = zstd::Decoder::new(data)?;
     let mut frames = Vec::new();
     let mut bytes = 0;
     let mut reader = BufReader::new(stream);

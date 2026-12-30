@@ -1,3 +1,4 @@
+use super::manifest::Manifest;
 use crate::{Error, Venue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,16 +27,6 @@ pub struct RawFrame {
 }
 
 pub type Offset = u64;
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Manifest {
-    pub session_id: Uuid,
-    pub first: u64,
-    pub last: u64,
-    pub bytes: u64,
-    pub sha256: String,
-    pub end: String,
-}
 
 struct Segment {
     session_id: Uuid,
@@ -95,10 +86,24 @@ impl Writer {
                 }
             }
             let required = reserved.saturating_add(SEGMENT_RESERVATION);
+            if used >= self.budget - self.budget / 5 {
+                tracing::warn!(
+                    used,
+                    budget = self.budget,
+                    "Занято не менее 80% бюджета истории"
+                );
+            }
             if u128::from(disk.blocks_available()) * u128::from(disk.fragment_size())
                 < u128::from(required)
                 || self.budget.saturating_sub(used) < required
             {
+                tracing::error!(
+                    state = "gap",
+                    used,
+                    required,
+                    budget = self.budget,
+                    "Запись остановлена из-за нехватки места"
+                );
                 return Err(Error::Capacity);
             }
             let path = self.dir.join(format!(
@@ -138,7 +143,17 @@ impl Writer {
             let part = segment.path.with_extension("part");
             let mut digest = Sha256::new();
             std::io::copy(&mut File::open(&part)?, &mut digest)?;
+            let target = segment.path.with_extension("zst");
             let manifest = Manifest {
+                version: 1,
+                key: format!(
+                    "live/{}",
+                    target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or(Error::Integrity)?
+                ),
+                stored_bytes: out.get_ref().metadata()?.len(),
                 session_id: segment.session_id,
                 first: segment.first,
                 last: segment.last,
@@ -146,14 +161,17 @@ impl Writer {
                 sha256: hex::encode(digest.finalize()),
                 end: reason.into(),
             };
-            let mut file = File::create(segment.path.with_extension("tmp"))?;
+            let mut file = File::create_new(segment.path.with_extension("tmp"))?;
             serde_json::to_writer(&mut file, &manifest)?;
             file.sync_all()?;
-            std::fs::rename(&part, segment.path.with_extension("zst"))?;
-            std::fs::rename(
+            std::fs::hard_link(&part, &target)?;
+            std::fs::remove_file(&part)?;
+            File::open(&self.dir)?.sync_all()?;
+            std::fs::hard_link(
                 segment.path.with_extension("tmp"),
                 segment.path.with_extension("json"),
             )?;
+            std::fs::remove_file(segment.path.with_extension("tmp"))?;
             File::open(&self.dir)?.sync_all()?;
         }
         Ok(())

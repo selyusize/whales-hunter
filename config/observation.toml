@@ -2,3 +2,6 @@ bybit = "wss://stream.bybit.com/v5/public/linear"
 binance = "wss://fstream.binance.com/market/ws"
 coinbase = "wss://ws-feed.exchange.coinbase.com"
 hyperliquid = "wss://api.hyperliquid.xyz/ws"
+
+[storage]
+mode = "local"

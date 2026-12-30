@@ -1,4 +1,8 @@
-use crate::{Error, RecorderConfig, Venue, config, infrastructure};
+use crate::{Error, HistorySync, Local, RecorderConfig, SyncReport, Venue, config, infrastructure};
+use infrastructure::archive::{
+    replay::{ArchiveReplay, History},
+    s3,
+};
 use std::{
     fs::File,
     path::PathBuf,
@@ -24,6 +28,11 @@ pub async fn run() -> Result<(), Error> {
         .unwrap_or_else(|_| "259200".into())
         .parse::<u64>()
         .map_err(|_| Error::Config("WHALES_RUN_SECONDS".into()))?;
+    let history = if settings.storage.mode == config::Mode::Hybrid {
+        Some(Arc::new(storage(settings.storage)?))
+    } else {
+        None
+    };
     let lock = File::create(dir.join(".recorder.lock"))?;
     lock.try_lock().map_err(|e| Error::Config(e.to_string()))?;
     for entry in std::fs::read_dir(&dir)? {
@@ -58,6 +67,26 @@ pub async fn run() -> Result<(), Error> {
             tasks.spawn(infrastructure::stream::run(config).in_current_span());
         }
     }
+    let uploader = history.as_ref().map(|history| {
+        let history = history.clone();
+        tokio::spawn(
+            async move {
+                let mut delay = 5;
+                loop {
+                    match upload(&history).await {
+                        Ok(report) if report.pending.is_empty() => delay = 5,
+                        Ok(_) => delay = (delay * 2).min(300),
+                        Err(error) => {
+                            tracing::warn!(%error,"Синхронизация истории отложена");
+                            delay = (delay * 2).min(300);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                }
+            }
+            .in_current_span(),
+        )
+    });
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     let end = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(end);
@@ -85,11 +114,23 @@ pub async fn run() -> Result<(), Error> {
         let finished = result.map_err(Error::from).and_then(|value| value);
         outcome = outcome.and(finished);
     }
+    if let Some(task) = uploader {
+        task.abort();
+        let _ = task.await;
+    }
+    if let Some(history) = history
+        && !matches!(
+            tokio::time::timeout(Duration::from_secs(10), upload(&history)).await,
+            Ok(Ok(_))
+        )
+    {
+        tracing::warn!("Закрытые сегменты останутся в очереди до следующего запуска");
+    }
     outcome
 }
 
 pub fn replay(input: crate::ReplayInput) -> Result<crate::ReplayReport, Error> {
-    let source = infrastructure::archive::replay::ArchiveReplay;
+    let source = ArchiveReplay(None);
     let handler = crate::observation::command::replay::handler::Handler::new(&source);
     crate::cli::replay::replay(input, &handler)
 }
@@ -97,4 +138,95 @@ pub fn replay(input: crate::ReplayInput) -> Result<crate::ReplayReport, Error> {
 pub fn replay_csv(archives: Vec<PathBuf>) -> Result<crate::CsvReport, Error> {
     use crate::observation::command::replay_csv::{command::Command, handler::Handler};
     Handler::new(&infrastructure::bybit::trades_csv::BybitCsv).handle(Command { archives })
+}
+
+fn storage(settings: config::Storage) -> Result<History, Error> {
+    let root = config::option("BYBIT_HISTORY_ROOT").map(PathBuf::from);
+    let live = config::option("WHALES_LIVE")
+        .map(PathBuf::from)
+        .or_else(|| root.as_ref().map(|r| r.join("live")));
+    let local = live.map(|live| Local {
+        live,
+        archives: root.map(|r| r.join("archives")),
+    });
+    let remote = match settings.mode {
+        config::Mode::Local => None,
+        config::Mode::Hybrid => {
+            use config::option;
+            let required = |name: &str| option(name).ok_or_else(|| Error::Config(name.into()));
+            Some(s3::connect(s3::Connection {
+                bucket: option("WHALES_S3_BUCKET").unwrap_or(settings.s3.bucket),
+                region: option("WHALES_S3_REGION").unwrap_or(settings.s3.region),
+                prefix: option("WHALES_S3_PREFIX").unwrap_or(settings.s3.prefix),
+                endpoint: option("WHALES_S3_ENDPOINT").or(settings.s3.endpoint),
+                access_key: required("WHALES_S3_ACCESS_KEY_ID")?,
+                secret_key: required("WHALES_S3_SECRET_ACCESS_KEY")?,
+                token: option("WHALES_S3_SESSION_TOKEN"),
+            })?)
+        }
+    };
+    if remote.is_none() && !local.as_ref().is_some_and(|s| s.live.is_dir()) {
+        return Err(Error::Config("Недоступен локальный каталог истории".into()));
+    }
+    Ok(History { local, remote })
+}
+
+async fn upload(history: &History) -> Result<SyncReport, Error> {
+    let local = history
+        .local
+        .as_ref()
+        .filter(|s| s.live.is_dir())
+        .ok_or_else(|| Error::Config("Недоступен каталог live".into()))?;
+    let remote = history
+        .remote
+        .as_ref()
+        .ok_or_else(|| Error::Config("Для выгрузки нужен режим hybrid".into()))?;
+    let report = HistorySync::new(local, remote, &remote.destination)
+        .sync_pending()
+        .await?;
+    let stat = nix::sys::statvfs::statvfs(&local.live)?;
+    let free_bytes = u128::from(stat.blocks_available()) * u128::from(stat.fragment_size());
+    tracing::info!(
+        operation = "history/sync",
+        free_bytes,
+        uploaded = report.uploaded.len(),
+        matched = report.matched.len(),
+        conflicts = report.conflicts.len(),
+        pending = report.pending.len(),
+        pending_bytes = report.pending_bytes,
+        oldest_pending_seconds = report.oldest_pending_seconds,
+        "Синхронизация истории"
+    );
+    Ok(report)
+}
+
+pub async fn sync_history() -> Result<SyncReport, Error> {
+    upload(&storage(config::load()?.storage)?).await
+}
+
+pub async fn audit_history() -> Result<SyncReport, Error> {
+    let history = storage(config::load()?.storage)?;
+    let local = history
+        .local
+        .filter(|s| s.live.is_dir())
+        .ok_or_else(|| Error::Config("Недоступен каталог live".into()))?;
+    let remote = history
+        .remote
+        .ok_or_else(|| Error::Config("Для сверки нужен режим hybrid".into()))?;
+    Ok(infrastructure::archive::sync::audit(&local, &remote).await?)
+}
+
+pub async fn list_history() -> Result<Vec<String>, Error> {
+    Ok(storage(config::load()?.storage)?.list().await?)
+}
+
+pub async fn replay_history(mut input: crate::ReplayInput) -> Result<crate::ReplayReport, Error> {
+    let mut keys = std::collections::HashSet::new();
+    input.segments.retain(|key| keys.insert(key.clone()));
+    let source = ArchiveReplay(Some(storage(config::load()?.storage)?));
+    tokio::task::spawn_blocking(move || {
+        let handler = crate::observation::command::replay::handler::Handler::new(&source);
+        crate::cli::replay::replay(input, &handler)
+    })
+    .await?
 }

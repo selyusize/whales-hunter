@@ -132,6 +132,12 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
             let manifest: Value =
                 serde_json::from_reader(File::open(path.with_extension("json"))?)?;
             assert_eq!(manifest["end"], "shutdown");
+            assert_eq!(manifest["version"], 1);
+            assert_eq!(
+                manifest["key"],
+                format!("live/{}", path.file_name().unwrap().to_string_lossy())
+            );
+            assert_eq!(manifest["stored_bytes"], std::fs::metadata(&path)?.len());
         }
     }
     assert_eq!(

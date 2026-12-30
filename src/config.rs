@@ -58,6 +58,7 @@ impl RecorderConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
+    pub storage: Storage,
     pub bybit: String,
     pub binance: String,
     pub coinbase: String,
@@ -65,8 +66,19 @@ pub(crate) struct Settings {
 }
 
 pub(crate) fn load() -> Result<Settings, Error> {
-    let mut settings: Settings = toml::from_str(include_str!("../config/observation.toml"))
-        .map_err(|e| Error::Config(e.to_string()))?;
+    let raw = match std::env::var_os("WHALES_CONFIG") {
+        Some(path) => std::fs::read_to_string(path)?,
+        None => include_str!("../config/observation.toml").to_owned(),
+    };
+    let mut settings: Settings =
+        toml::from_str(&raw).map_err(|_| Error::Config("Некорректный файл конфигурации".into()))?;
+    if let Some(mode) = option("WHALES_STORAGE_MODE") {
+        settings.storage.mode = match mode.as_str() {
+            "local" => Mode::Local,
+            "hybrid" => Mode::Hybrid,
+            _ => return Err(Error::Config("WHALES_STORAGE_MODE".into())),
+        };
+    }
     for (name, url) in [
         ("WHALES_BYBIT", &mut settings.bybit),
         ("WHALES_BINANCE", &mut settings.binance),
@@ -90,4 +102,32 @@ pub fn health_path() -> PathBuf {
     std::env::var_os("WHALES_HEALTH_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/whales.health"))
+}
+
+#[derive(Deserialize, Copy, Clone, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Mode {
+    Local,
+    Hybrid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Storage {
+    pub mode: Mode,
+    #[serde(default)]
+    pub s3: S3Settings,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct S3Settings {
+    pub bucket: String,
+    pub region: String,
+    pub prefix: String,
+    pub endpoint: Option<String>,
+}
+
+pub(crate) fn option(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
 }
