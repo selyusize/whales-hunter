@@ -197,25 +197,40 @@ impl History {
     }
 
     async fn read(&self, key: &str) -> Result<VerifiedSegment, Error> {
-        let name = manifest_key(key)?;
-        let mut expected = None;
-        if let Some(local) = &self.local {
-            match read_data(local, &name, MAX_MANIFEST_BYTES).await {
-                Ok(Some(raw)) => match load(local, key, &raw, None).await {
-                    Ok(segment) => return Ok(segment),
-                    Err(error) if self.remote.is_none() => return Err(error),
-                    Err(_) => expected = Some(raw),
-                },
-                Err(error) if self.remote.is_none() => return Err(error.into()),
-                _ => {}
-            }
-        }
-        let remote = self.remote.as_ref().ok_or(Error::Integrity)?;
-        let raw = read_data(remote, &name, MAX_MANIFEST_BYTES)
-            .await?
-            .ok_or(Error::Integrity)?;
-        load(remote, key, &raw, expected.as_deref()).await
+        read_history(
+            self.local.as_ref().map(|s| s as &dyn HistoryStorage),
+            self.remote.as_ref().map(|s| s as &dyn HistoryStorage),
+            key,
+        )
+        .await
     }
+}
+
+async fn read_history(
+    local: Option<&dyn HistoryStorage>,
+    remote: Option<&dyn HistoryStorage>,
+    key: &str,
+) -> Result<VerifiedSegment, Error> {
+    let name = manifest_key(key)?;
+    let mut expected = None;
+    if let Some(local) = local {
+        match read_data(local, &name, MAX_MANIFEST_BYTES).await {
+            Ok(Some(raw)) => match load(local, key, &raw, None).await {
+                Ok(segment) => return Ok(segment),
+                Err(error) if remote.is_none() => return Err(error),
+                Err(_) => expected = Some(raw),
+            },
+            // Повреждение доступного манифеста нельзя скрывать удалённой копией.
+            Err(StorageError::Integrity) => return Err(Error::Integrity),
+            Err(error) if remote.is_none() => return Err(error.into()),
+            _ => {}
+        }
+    }
+    let remote = remote.ok_or(Error::Integrity)?;
+    let raw = read_data(remote, &name, MAX_MANIFEST_BYTES)
+        .await?
+        .ok_or(Error::Integrity)?;
+    load(remote, key, &raw, expected.as_deref()).await
 }
 
 async fn load(
@@ -235,4 +250,62 @@ async fn load(
         return Err(Error::Integrity);
     }
     decode_segment(manifest, &data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::archive::{local::Local, writer::Writer};
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
+
+    #[tokio::test]
+    async fn hybrid_replay_rejects_invalid_local_manifest_before_remote_fallback()
+    -> Result<(), Error> {
+        let local = tempfile::tempdir()?;
+        let remote = tempfile::tempdir()?;
+        for dir in [&local, &remote] {
+            fs::create_dir(dir.path().join("live"))?;
+        }
+        let mut writer = Writer::new(
+            remote.path().join("live"),
+            None,
+            256 * 1024 * 1024,
+            Arc::new(Mutex::new(())),
+        );
+        writer.append(&crate::RawFrame {
+            venue: Venue::Bybit,
+            session_id: uuid::Uuid::nil(),
+            sequence: 1,
+            received_at: time::OffsetDateTime::UNIX_EPOCH,
+            adapter_version: "test".into(),
+            payload: "{}".into(),
+        })?;
+        writer.close("shutdown")?;
+        let source = Local::new(local.path().into());
+        let target = Local::new(remote.path().into());
+        let key = target
+            .list()
+            .await?
+            .into_iter()
+            .find(|k| k.ends_with(".zst"))
+            .ok_or(Error::Integrity)?;
+        let read = || read_history(Some(&source), Some(&target), &key);
+        assert_eq!(read().await?.frames.len(), 1);
+        let path = local.path().join(manifest_key(&key)?);
+        let mut valid = fs::read(remote.path().join(manifest_key(&key)?))?;
+        valid.resize(MAX_MANIFEST_BYTES as usize, b' ');
+        fs::write(&path, valid)?;
+        assert_eq!(read().await?.frames.len(), 1);
+        for size in [MAX_MANIFEST_BYTES as usize + 1, 0] {
+            fs::write(&path, vec![b' '; size])?;
+            assert!(
+                matches!(read().await, Err(Error::Integrity)),
+                "local manifest size {size}"
+            );
+        }
+        Ok(())
+    }
 }
