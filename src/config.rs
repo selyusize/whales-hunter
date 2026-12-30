@@ -30,6 +30,7 @@ pub struct RecorderConfig {
     pub venue: Venue,
     pub endpoint: String,
     pub dir: PathBuf,
+    pub archives: Option<PathBuf>,
     pub shutdown: watch::Receiver<bool>,
     pub ready: Arc<AtomicBool>,
     pub budget: u64,
@@ -46,6 +47,9 @@ impl RecorderConfig {
         Self {
             venue,
             endpoint,
+            archives: dir
+                .ends_with("live")
+                .then(|| dir.with_file_name("archives")),
             dir,
             shutdown,
             ready: Arc::new(AtomicBool::new(false)),
@@ -58,6 +62,7 @@ impl RecorderConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
+    #[serde(default)]
     pub storage: Storage,
     pub bybit: String,
     pub binance: String,
@@ -104,14 +109,15 @@ pub fn health_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/whales.health"))
 }
 
-#[derive(Deserialize, Copy, Clone, PartialEq)]
+#[derive(Deserialize, Default, Copy, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Mode {
+    #[default]
     Local,
     Hybrid,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Storage {
     pub mode: Mode,

@@ -16,7 +16,14 @@ pub fn read_segment(path: &Path) -> Result<Vec<RawFrame>, Error> {
 }
 
 pub(crate) fn read_verified_segment(path: &Path) -> Result<VerifiedSegment, Error> {
-    let raw = std::fs::read(path.with_extension("json"))?;
+    read_with_manifest(path, &path.with_extension("json"))
+}
+
+pub(crate) fn read_with_manifest(
+    path: &Path,
+    manifest_path: &Path,
+) -> Result<VerifiedSegment, Error> {
+    let raw = std::fs::read(manifest_path)?;
     let data = std::fs::read(path)?;
     let manifest: Manifest = serde_json::from_slice(&raw)?;
     let filename = path

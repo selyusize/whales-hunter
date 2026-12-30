@@ -40,15 +40,22 @@ struct Segment {
 
 pub(crate) struct Writer {
     pub dir: PathBuf,
+    archives: Option<PathBuf>,
     pub budget: u64,
     segment: Option<Segment>,
     archive_gate: Arc<Mutex<()>>,
 }
 
 impl Writer {
-    pub fn new(dir: PathBuf, budget: u64, archive_gate: Arc<Mutex<()>>) -> Self {
+    pub fn new(
+        dir: PathBuf,
+        archives: Option<PathBuf>,
+        budget: u64,
+        archive_gate: Arc<Mutex<()>>,
+    ) -> Self {
         Self {
             dir,
+            archives,
             budget,
             segment: None,
             archive_gate,
@@ -82,6 +89,16 @@ impl Writer {
                     {
                         reserved =
                             reserved.saturating_add(SEGMENT_RESERVATION.saturating_sub(bytes));
+                    }
+                }
+            }
+            if let Some(archives) = &self.archives
+                && archives.try_exists()?
+            {
+                for entry in walkdir::WalkDir::new(archives).follow_root_links(false) {
+                    let entry = entry?;
+                    if entry.file_type().is_file() {
+                        used = used.saturating_add(entry.metadata()?.len());
                     }
                 }
             }
@@ -194,8 +211,13 @@ mod tests {
             payload: "{}".into(),
         };
         let gate = Arc::new(Mutex::new(()));
-        let mut first = Writer::new(dir.path().into(), MAX_BYTES + 1024 * 1024, gate.clone());
-        let mut second = Writer::new(dir.path().into(), MAX_BYTES + 1024 * 1024, gate);
+        let mut first = Writer::new(
+            dir.path().into(),
+            None,
+            MAX_BYTES + 1024 * 1024,
+            gate.clone(),
+        );
+        let mut second = Writer::new(dir.path().into(), None, MAX_BYTES + 1024 * 1024, gate);
         first.append(&frame)?;
         let other = RawFrame {
             venue: Venue::Binance,

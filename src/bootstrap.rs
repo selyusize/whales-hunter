@@ -36,7 +36,26 @@ pub async fn run() -> Result<(), Error> {
     let lock = File::create(dir.join(".recorder.lock"))?;
     lock.try_lock().map_err(|e| Error::Config(e.to_string()))?;
     for entry in std::fs::read_dir(&dir)? {
-        let path = entry?.path();
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        // Сбой между публикацией данных и манифеста. Восстанавливаем под блокировкой сборщика.
+        if path.extension().is_some_and(|ext| ext == "zst")
+            && !path.with_extension("json").try_exists()?
+        {
+            let temp = path.with_extension("tmp");
+            if temp.symlink_metadata().is_ok_and(|m| m.is_file())
+                && infrastructure::archive::reader::read_with_manifest(&path, &temp).is_ok()
+            {
+                std::fs::hard_link(&temp, path.with_extension("json"))?;
+                File::open(&dir)?.sync_all()?;
+                std::fs::remove_file(temp)?;
+                tracing::info!(path=%path.display(), "Восстановлен манифест сегмента");
+                continue;
+            }
+        }
         if path.extension().is_some_and(|ext| {
             ext == "part" || (ext == "zst" && !path.with_extension("json").exists())
         }) {
@@ -58,6 +77,9 @@ pub async fn run() -> Result<(), Error> {
         (Venue::Hyperliquid, settings.hyperliquid),
     ] {
         let mut config = RecorderConfig::new(venue, endpoint, dir.clone(), shutdown.clone());
+        if let Some(root) = config::option("BYBIT_HISTORY_ROOT") {
+            config.archives = Some(PathBuf::from(root).join("archives"));
+        }
         config.budget = budget;
         config.archive_gate = archive_gate.clone();
         states.push(config.ready.clone());
@@ -146,8 +168,11 @@ fn storage(settings: config::Storage) -> Result<History, Error> {
         .map(PathBuf::from)
         .or_else(|| root.as_ref().map(|r| r.join("live")));
     let local = live.map(|live| Local {
+        archives: root.map(|r| r.join("archives")).or_else(|| {
+            live.ends_with("live")
+                .then(|| live.with_file_name("archives"))
+        }),
         live,
-        archives: root.map(|r| r.join("archives")),
     });
     let remote = match settings.mode {
         config::Mode::Local => None,

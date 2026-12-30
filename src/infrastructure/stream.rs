@@ -42,6 +42,7 @@ pub(crate) async fn run(mut config: RecorderConfig) -> Result<(), Error> {
     let mut retries = 0;
     let mut writer = Writer::new(
         config.dir.clone(),
+        config.archives.clone(),
         config.budget,
         config.archive_gate.clone(),
     );

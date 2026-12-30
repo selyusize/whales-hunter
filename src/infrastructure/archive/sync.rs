@@ -46,21 +46,19 @@ impl<'a> HistorySync<'a> {
     pub async fn sync_pending(&self) -> Result<SyncReport, StorageError> {
         let mut report = SyncReport::default();
         let now = SystemTime::now();
-        let keys = self.local.list().await?;
-        for name in keys.iter().filter(|k| k.ends_with(".json")) {
-            let key = format!("{}.zst", name.trim_end_matches(".json"));
-            if manifest_key(&key)? != *name {
-                continue;
-            }
+        for key in segment_keys(self.local.list().await?) {
+            let name = manifest_key(&key)?;
             let Some(meta) = self.local.metadata(&key).await? else {
+                tracing::error!(%key, "Нет данных для локального манифеста");
+                report.conflicts.push(key);
                 continue;
             };
-            match self.copy(&key, name, meta.size).await {
+            match self.copy(&key, &name, meta.size).await {
                 Ok(Outcome::Verified) => report.verified += 1,
                 Ok(Outcome::Uploaded) => report.uploaded.push(key),
                 Ok(Outcome::Matched) => report.matched.push(key),
                 Err(StorageError::Integrity | StorageError::Key) => {
-                    tracing::error!(%key,"Конфликт истории, обе копии сохранены");
+                    tracing::error!(%key,"Неполная или несовпадающая история, выгрузка заблокирована");
                     report.conflicts.push(key);
                 }
                 Err(error) => {
@@ -150,16 +148,8 @@ pub(crate) async fn audit(
     local: &dyn HistoryStorage,
     remote: &dyn HistoryStorage,
 ) -> Result<SyncReport, StorageError> {
-    let mut keys = std::collections::BTreeSet::new();
-    for store in [local, remote] {
-        for name in store.list().await? {
-            if name.ends_with(".zst") {
-                keys.insert(name);
-            } else if let Some(stem) = name.strip_suffix(".json") {
-                keys.insert(format!("{stem}.zst"));
-            }
-        }
-    }
+    let mut keys = segment_keys(local.list().await?);
+    keys.extend(segment_keys(remote.list().await?));
     let mut report = SyncReport::default();
     for key in keys {
         let name = manifest_key(&key)?;
@@ -187,4 +177,17 @@ pub(crate) async fn audit(
         }
     }
     Ok(report)
+}
+
+fn segment_keys(names: Vec<String>) -> std::collections::BTreeSet<String> {
+    names
+        .into_iter()
+        .filter_map(|name| {
+            if let Some(stem) = name.strip_suffix(".json") {
+                Some(format!("{stem}.zst"))
+            } else {
+                name.ends_with(".zst").then_some(name)
+            }
+        })
+        .collect()
 }

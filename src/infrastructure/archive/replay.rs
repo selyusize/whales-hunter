@@ -90,21 +90,37 @@ impl History {
 
     async fn read(&self, key: &str) -> Result<VerifiedSegment, Error> {
         let name = manifest_key(key)?;
+        let mut expected = None;
         if let Some(local) = &self.local {
-            match load(local, key, &name).await {
-                Ok(segment) => return Ok(segment),
-                Err(error) if self.remote.is_none() => return Err(error),
-                Err(_) => {}
+            match local.read(&name).await {
+                Ok(Some(raw)) => match load(local, key, &raw, None).await {
+                    Ok(segment) => return Ok(segment),
+                    Err(error) if self.remote.is_none() => return Err(error),
+                    Err(_) => expected = Some(raw),
+                },
+                Err(error) if self.remote.is_none() => return Err(error.into()),
+                _ => {}
             }
         }
         let remote = self.remote.as_ref().ok_or(Error::Integrity)?;
-        load(remote, key, &name).await
+        let raw = remote.read(&name).await?.ok_or(Error::Integrity)?;
+        load(remote, key, &raw, expected.as_deref()).await
     }
 }
 
-async fn load(store: &dyn HistoryStorage, key: &str, name: &str) -> Result<VerifiedSegment, Error> {
-    let raw = store.read(name).await?.ok_or(Error::Integrity)?;
+async fn load(
+    store: &dyn HistoryStorage,
+    key: &str,
+    raw: &[u8],
+    expected: Option<&[u8]>,
+) -> Result<VerifiedSegment, Error> {
     let data = store.read(key).await?.ok_or(Error::Integrity)?;
-    let manifest = Manifest::parse(&raw, key, data.len() as u64)?;
+    let size = data.len() as u64;
+    let manifest = Manifest::parse(raw, key, size)?;
+    if let Some(local) = expected
+        && Manifest::parse(local, key, size)? != manifest
+    {
+        return Err(Error::Integrity);
+    }
     decode_segment(manifest, &data)
 }

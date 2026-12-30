@@ -222,7 +222,16 @@ fn minio_outage_restart_and_remote_only_replay() -> Result {
         serde_json::from_slice::<Value>(&audit.stdout)?["matched"],
         json!(["live/1.zst", "live/2.zst"])
     );
+    let repeated = command(true).args(args).arg("live/1.zst").output()?;
+    assert_eq!(repeated.stdout, local.stdout);
     fs::write(live.join("1.zst"), b"corrupt")?;
+    let only = command(true)
+        .env("WHALES_S3_PREFIX", "empty")
+        .args(["replay", "--history", "live/1.zst"])
+        .output()?;
+    let broken: Value = serde_json::from_slice(&only.stdout)?;
+    assert_eq!(broken["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(broken["entries"][0]["kind"], "gap");
     let audit = command(true).arg("history-audit").output()?;
     assert!(!audit.status.success());
     assert_eq!(
@@ -230,6 +239,22 @@ fn minio_outage_restart_and_remote_only_replay() -> Result {
         json!(["live/1.zst"])
     );
     assert_eq!(command(true).args(args).output()?.stdout, local.stdout);
+    // Другая валидная локальная история под тем же ключом, затем потеря её данных.
+    fs::copy(live.join("2.zst"), live.join("1.zst"))?;
+    let mut different: Value = serde_json::from_slice(&fs::read(live.join("2.json"))?)?;
+    different["key"] = json!("live/1.zst");
+    fs::write(live.join("1.json"), serde_json::to_vec(&different)?)?;
+    let conflict = command(true).arg("history-sync").output()?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&conflict.stdout)?["conflicts"],
+        json!(["live/1.zst"])
+    );
+    fs::remove_file(live.join("1.zst"))?;
+    let replay = command(true)
+        .args(["replay", "--history", "live/1.zst"])
+        .output()?;
+    let mismatch: Value = serde_json::from_slice(&replay.stdout)?;
+    assert_eq!(mismatch["entries"][0]["kind"], "gap");
     let clean = tempfile::tempdir()?;
     assert_eq!(
         command(false)
