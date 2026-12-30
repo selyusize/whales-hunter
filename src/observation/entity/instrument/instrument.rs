@@ -10,7 +10,7 @@ use std::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct InstrumentKey {
     pub venue: MarketVenue,
     pub market: MarketKind,

@@ -1,6 +1,6 @@
 use crate::{
     Error,
-    observation::entity::market_event::market_event::{Side, Trade},
+    observation::entity::{market_event::market_event::Side, window::window::FlowTotals},
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -9,57 +9,6 @@ pub const LARGE: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
 pub const COOLDOWN: usize = 30;
 pub const MOVE_BPS: u32 = 5;
 pub const HORIZON: usize = 6;
-pub const QUANTILE_PER_MILLE: usize = 999;
-
-#[derive(Clone, Default)]
-pub struct Second {
-    buy: Decimal,
-    sell: Decimal,
-    largest: Decimal,
-    largest_side: Option<Side>,
-    last: Option<Decimal>,
-}
-
-impl Second {
-    pub fn record(&mut self, trade: &Trade) -> Result<Decimal, Error> {
-        // checked_mul может округлить произведение, если не хватает разрядов.
-        let amount = trade
-            .price
-            .checked_mul(trade.qty)
-            .filter(|n| n.scale() == trade.price.scale() + trade.qty.scale())
-            .ok_or_else(|| {
-                Error::Archive("номинал не помещается в Decimal без округления".into())
-            })?;
-        let sum = match trade.side {
-            Side::Buy => &mut self.buy,
-            Side::Sell => &mut self.sell,
-            Side::Unknown => return Ok(amount),
-        };
-        *sum = sum
-            .checked_add(amount)
-            .filter(|n| n.scale() == sum.scale().max(amount.scale()))
-            .ok_or_else(|| {
-                Error::Archive("секундная сумма не помещается в Decimal без округления".into())
-            })?;
-        if amount > self.largest {
-            self.largest = amount;
-            self.largest_side = Some(trade.side);
-        }
-        self.last = Some(trade.price);
-        Ok(amount)
-    }
-}
-
-pub fn percentile(mut values: Vec<Decimal>) -> Result<Decimal, Error> {
-    let rank = values
-        .len()
-        .checked_mul(QUANTILE_PER_MILLE)
-        .ok_or(Error::Integrity)?
-        .div_ceil(1000);
-    let index = rank.checked_sub(1).ok_or(Error::Integrity)?;
-    Ok(*values.select_nth_unstable(index).1)
-}
-
 #[derive(Default, Serialize)]
 pub struct Method {
     pub threshold: Decimal,
@@ -79,11 +28,13 @@ pub struct Outcomes {
 pub struct Summary {
     pub qualifying: usize,
     pub missed: usize,
-    pub thresholds: [Decimal; 2],
     pub outcomes: Option<Outcomes>,
 }
 
-pub fn summarize(seconds: &mut [Second], previous: Option<[Decimal; 2]>) -> Result<Summary, Error> {
+pub fn summarize(
+    seconds: &mut [FlowTotals],
+    previous: Option<[Decimal; 2]>,
+) -> Result<Summary, Error> {
     let mut qualifying = 0;
     let mut missed = 0;
     let mut last = None;
@@ -103,10 +54,6 @@ pub fn summarize(seconds: &mut [Second], previous: Option<[Decimal; 2]>) -> Resu
             missed += usize::from(second.largest < LARGE);
         }
     }
-    let thresholds = [
-        percentile(seconds.iter().map(|s| s.largest).collect())?,
-        percentile(seconds.iter().map(|s| (s.buy - s.sell).abs()).collect())?,
-    ];
     let mut outcomes = None;
     if let Some([a, b]) = previous {
         let mut result = Outcomes::default();
@@ -162,7 +109,6 @@ pub fn summarize(seconds: &mut [Second], previous: Option<[Decimal; 2]>) -> Resu
     Ok(Summary {
         qualifying,
         missed,
-        thresholds,
         outcomes,
     })
 }

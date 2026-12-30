@@ -323,3 +323,33 @@ fn gzip_pilot_uses_previous_day_and_half_open_cooldown() -> Result<(), Box<dyn s
     assert!(!replay_files(&[&train, &test])?.status.success());
     Ok(())
 }
+
+#[test]
+fn csv_sliding_counts_repeated_windows_but_does_not_invent_arrival_times()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let train = dir.path().join("BTCUSDT2026-12-20.csv");
+    let test = dir.path().join("BTCUSDT2026-12-21.csv");
+    let header = "timestamp,symbol,side,size,price,trdMatchID\n";
+    let mut history = header.to_string();
+    for i in 0..120 {
+        history.push_str(&format!("{}.500,BTCUSDT,Buy,1,100,{i}\n", 1797724800 + i));
+    }
+    std::fs::write(&train, history)?;
+    std::fs::write(
+        &test,
+        format!("{header}1797811260.500,BTCUSDT,Buy,1,200,a\n"),
+    )?;
+    let output = replay_files(&[&train, &test])?;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let c = &report["window_comparisons"][0];
+    assert_eq!(c["fixed"]["single"]["raw_windows"], 1);
+    assert_eq!(c["sliding"]["single"]["raw_windows"], 10);
+    assert_eq!(c["sliding"]["single"]["episodes"], 1);
+    assert_eq!(c["sliding"]["single"]["repeated_windows"], 9);
+    assert_eq!(c["sliding"]["single"]["first_window_end_ms"], 60_600);
+    assert_eq!(c["fixed"]["single"]["first_window_end_ms"], 61_000);
+    assert!(c["late_trades"].is_null());
+    Ok(())
+}

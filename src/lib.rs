@@ -59,3 +59,17 @@ pub use observation::command::reconcile_trades::command::Command as ReconcileInp
 pub use observation::entity::recent_trade::recent_trade::{
     RecentTrade, ReconcileReport, ReconcileStatus,
 };
+
+pub use bootstrap::detect_flow;
+pub use observation::command::detect_flow::command::{Command as FlowRun, Report as FlowReport};
+pub use observation::entity::profile::profile::{BaselineSample, Profile as FlowProfile};
+pub use observation::entity::signal::signal::{Detector as FlowDetector, Signal as FlowSignal};
+pub use observation::entity::window::window::{
+    Input as FlowInput, Observation as FlowObservation, Window,
+};
+pub use observation::service::baseline::{profile as baseline_profile, threshold};
+
+pub use bootstrap::compare_flow;
+pub use observation::command::compare_flow::command::{
+    Command as CompareFlowRun, Report as CompareFlowReport,
+};

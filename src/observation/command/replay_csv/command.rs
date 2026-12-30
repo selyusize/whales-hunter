@@ -1,4 +1,4 @@
-use crate::observation::service::pilot::Outcomes;
+use crate::observation::service::{pilot::Outcomes, sliding::Comparison};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -29,6 +29,16 @@ pub struct Pilot {
 }
 
 #[derive(Serialize)]
+pub struct WindowComparison {
+    pub symbol: String,
+    pub date: String,
+    pub trained_on: String,
+    pub fixed: Comparison,
+    pub sliding: Comparison,
+    pub late_trades: Option<usize>,
+}
+
+#[derive(Serialize)]
 pub struct Parameters {
     pub large_usdt: Decimal,
     pub dominance_percent: u8,
@@ -44,4 +54,5 @@ pub struct Report {
     pub parameters: Parameters,
     pub days: Vec<Day>,
     pub pilots: Vec<Pilot>,
+    pub window_comparisons: Vec<WindowComparison>,
 }

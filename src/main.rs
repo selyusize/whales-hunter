@@ -58,6 +58,34 @@ async fn main() -> Result<(), whales::Error> {
         println!();
         return Ok(());
     }
+    if operation.as_deref() == Some("compare-flow") {
+        let mut args = std::env::args_os().skip(2);
+        let path = args
+            .next()
+            .ok_or_else(|| whales::Error::Config("compare-flow INPUT_JSON".into()))?;
+        if args.next().is_some() {
+            return Err(whales::Error::Config("compare-flow INPUT_JSON".into()));
+        }
+        let input = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
+        let report = whales::compare_flow(input)?;
+        serde_json::to_writer(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
+    if operation.as_deref() == Some("detect-flow") {
+        let mut args = std::env::args_os().skip(2);
+        let path = args
+            .next()
+            .ok_or_else(|| whales::Error::Config("detect-flow INPUT_JSON".into()))?;
+        if args.next().is_some() {
+            return Err(whales::Error::Config("detect-flow INPUT_JSON".into()));
+        }
+        let input = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
+        let report = whales::detect_flow(input)?;
+        serde_json::to_writer(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
     if operation.as_deref() == Some("replay") {
         let history = std::env::args_os()
             .nth(2)

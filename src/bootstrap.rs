@@ -265,3 +265,11 @@ pub fn reconcile_trades(input: crate::ReconcileInput) -> Result<crate::Reconcile
 pub async fn fetch_recent_trades(base: &str, symbol: &str) -> Result<Vec<u8>, Error> {
     infrastructure::bybit::recent_trades::fetch(base, symbol).await
 }
+
+pub fn detect_flow(input: crate::FlowRun) -> Result<crate::FlowReport, Error> {
+    crate::observation::command::detect_flow::handler::Handler.handle(input)
+}
+
+pub fn compare_flow(input: crate::CompareFlowRun) -> Result<crate::CompareFlowReport, Error> {
+    crate::observation::command::compare_flow::handler::Handler.handle(input)
+}
