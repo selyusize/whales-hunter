@@ -1,0 +1,1 @@
+ {"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1700000000000,"cts":1699999999999,"data":{"s":"BTCUSDT","u":1,"seq":12,"b":[["99","1"]],"a":[["100","2"]]},"extra":42}
