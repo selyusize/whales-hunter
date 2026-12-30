@@ -12,12 +12,14 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
     std::fs::create_dir(&live)?;
     let health = dir.path().join("health");
     let log = dir.path().join("recorder.log");
+    let journal = dir.path().join("research.ndjson");
     let mut child = Command::new(env!("CARGO_BIN_EXE_whales"));
     child
         .env_clear()
         .env("WHALES_LIVE", &live)
         .env("WHALES_HEALTH_FILE", &health)
         .env("WHALES_RUN_SECONDS", "15")
+        .env("WHALES_RESEARCH_JOURNAL", &journal)
         .env("WHALES_BUDGET_GB", "2")
         .stdout(File::create(&log)?);
     let mut servers = Vec::new();
@@ -114,6 +116,7 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
     }
 
     let mut actual = BTreeMap::new();
+    let mut raw_paths = Vec::new();
     for entry in std::fs::read_dir(&live)? {
         let path = entry?.path();
         assert!(
@@ -123,6 +126,7 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
         );
         if path.extension().is_some_and(|ext| ext == "zst") {
             let frames = read_segment(&path)?;
+            raw_paths.push(path.clone());
             let venue = frames.first().ok_or("пустой сегмент")?.venue.to_string();
             let payloads = frames
                 .into_iter()
@@ -153,6 +157,31 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
             .collect()
     );
 
+    let replayed = whales::replay_research_with_archives(journal.clone(), raw_paths.clone())?;
+    assert!(replayed.records > 20);
+    assert!(replayed.observations.is_empty());
+    assert!(replayed.raw_events_verified.is_some_and(|count| count > 0));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_whales"));
+    let cli = command
+        .arg("replay-research")
+        .arg(&journal)
+        .args(&raw_paths)
+        .output()?;
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.stdout)?["raw_events_verified"],
+        serde_json::to_value(replayed.raw_events_verified)?
+    );
+    let absent = dir.path().join("missing.zst");
+    assert!(whales::replay_research_with_archives(journal.clone(), vec![absent]).is_err());
+    let journal_text = std::fs::read_to_string(&journal)?;
+    assert!(journal_text.contains("\"kind\":\"begin\""));
+    assert!(journal_text.contains("\"kind\":\"subscribed_at\""));
+    assert!(journal_text.contains("\"kind\":\"end\""));
     let logs = std::fs::read_to_string(log)?;
     for line in logs.lines() {
         let _: Value = serde_json::from_str(line)?;

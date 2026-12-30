@@ -102,3 +102,9 @@ pub use observation::entity::{
     },
 };
 pub use observation::service::position::classify;
+
+pub use bootstrap::{
+    JournalReplayReport, JournalTransition, replay_research, replay_research_with_archives,
+};
+pub use event_register::journal_input;
+pub use infrastructure::journal::writer::JournalWriter;

@@ -7,6 +7,7 @@ pub mod cross_market;
 pub mod impact;
 pub mod instrument;
 pub mod instrument_key;
+pub mod journal_input;
 pub mod market_event;
 pub mod position;
 pub mod profile;

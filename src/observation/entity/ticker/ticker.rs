@@ -2,14 +2,14 @@ use crate::observation::entity::market_event::market_event::{TickerUpdate, Updat
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct TimedValue {
     pub value: Decimal,
     pub exchange_time_ms: Option<i64>,
     pub received_at: Option<OffsetDateTime>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct TickerState {
     pub mark_price: Option<TimedValue>,
     pub index_price: Option<TimedValue>,

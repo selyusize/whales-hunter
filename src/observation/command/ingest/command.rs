@@ -11,7 +11,7 @@ pub struct Command {
     pub input: FeedInput,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct IngestResult {
     pub key: InstrumentKey,
     pub session_id: Uuid,

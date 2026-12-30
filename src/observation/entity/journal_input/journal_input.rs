@@ -1,0 +1,197 @@
+use crate::{
+    Error,
+    observation::entity::{
+        instrument::instrument::FeedInput,
+        instrument_key::instrument_key::{InstrumentKey, SourceChannel},
+        market_event::market_event::MarketEvent,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapturedInput {
+    Event {
+        event: Box<MarketEvent>,
+    },
+    TimedEvent {
+        event: Box<MarketEvent>,
+        offset_ns: u64,
+    },
+    Begin {
+        key: InstrumentKey,
+        session_id: Uuid,
+    },
+    Subscribed {
+        key: InstrumentKey,
+        session_id: Uuid,
+    },
+    SubscribedAt {
+        key: InstrumentKey,
+        session_id: Uuid,
+        offset_ns: u64,
+    },
+    Tick {
+        key: InstrumentKey,
+        session_id: Uuid,
+        offset_ns: u64,
+    },
+    BookRecoveryStarted {
+        key: InstrumentKey,
+        session_id: Uuid,
+    },
+    BookResubscribed {
+        key: InstrumentKey,
+        session_id: Uuid,
+        offset_ns: u64,
+    },
+    End {
+        key: InstrumentKey,
+        session_id: Uuid,
+    },
+    Gap {
+        key: InstrumentKey,
+        session_id: Uuid,
+        channel: SourceChannel,
+    },
+}
+
+impl CapturedInput {
+    pub fn capture(input: &FeedInput, origin: Instant) -> Result<Self, Error> {
+        let offset = |at: Instant| -> Result<u64, Error> {
+            u64::try_from(
+                at.checked_duration_since(origin)
+                    .ok_or(Error::Integrity)?
+                    .as_nanos(),
+            )
+            .map_err(|_| Error::Integrity)
+        };
+        Ok(match input {
+            FeedInput::Event(event) => Self::Event {
+                event: event.clone(),
+            },
+            FeedInput::TimedEvent { event, at } => Self::TimedEvent {
+                event: event.clone(),
+                offset_ns: offset(*at)?,
+            },
+            FeedInput::Begin { key, session_id } => Self::Begin {
+                key: key.clone(),
+                session_id: *session_id,
+            },
+            FeedInput::Subscribed { key, session_id } => Self::Subscribed {
+                key: key.clone(),
+                session_id: *session_id,
+            },
+            FeedInput::SubscribedAt {
+                key,
+                session_id,
+                at,
+            } => Self::SubscribedAt {
+                key: key.clone(),
+                session_id: *session_id,
+                offset_ns: offset(*at)?,
+            },
+            FeedInput::Tick {
+                key,
+                session_id,
+                at,
+            } => Self::Tick {
+                key: key.clone(),
+                session_id: *session_id,
+                offset_ns: offset(*at)?,
+            },
+            FeedInput::BookRecoveryStarted { key, session_id } => Self::BookRecoveryStarted {
+                key: key.clone(),
+                session_id: *session_id,
+            },
+            FeedInput::BookResubscribed {
+                key,
+                session_id,
+                at,
+            } => Self::BookResubscribed {
+                key: key.clone(),
+                session_id: *session_id,
+                offset_ns: offset(*at)?,
+            },
+            FeedInput::End { key, session_id } => Self::End {
+                key: key.clone(),
+                session_id: *session_id,
+            },
+            FeedInput::Gap {
+                key,
+                session_id,
+                channel,
+            } => Self::Gap {
+                key: key.clone(),
+                session_id: *session_id,
+                channel: *channel,
+            },
+        })
+    }
+
+    pub fn event(&self) -> Option<&MarketEvent> {
+        match self {
+            Self::Event { event } | Self::TimedEvent { event, .. } => Some(event.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn restore(self, origin: Instant) -> Result<FeedInput, Error> {
+        let instant = |offset_ns| {
+            origin
+                .checked_add(Duration::from_nanos(offset_ns))
+                .ok_or(Error::Integrity)
+        };
+        Ok(match self {
+            Self::Event { event } => FeedInput::Event(event),
+            Self::TimedEvent { event, offset_ns } => FeedInput::TimedEvent {
+                event,
+                at: instant(offset_ns)?,
+            },
+            Self::Begin { key, session_id } => FeedInput::Begin { key, session_id },
+            Self::Subscribed { key, session_id } => FeedInput::Subscribed { key, session_id },
+            Self::SubscribedAt {
+                key,
+                session_id,
+                offset_ns,
+            } => FeedInput::SubscribedAt {
+                key,
+                session_id,
+                at: instant(offset_ns)?,
+            },
+            Self::Tick {
+                key,
+                session_id,
+                offset_ns,
+            } => FeedInput::Tick {
+                key,
+                session_id,
+                at: instant(offset_ns)?,
+            },
+            Self::BookRecoveryStarted { key, session_id } => {
+                FeedInput::BookRecoveryStarted { key, session_id }
+            }
+            Self::BookResubscribed {
+                key,
+                session_id,
+                offset_ns,
+            } => FeedInput::BookResubscribed {
+                key,
+                session_id,
+                at: instant(offset_ns)?,
+            },
+            Self::End { key, session_id } => FeedInput::End { key, session_id },
+            Self::Gap {
+                key,
+                session_id,
+                channel,
+            } => FeedInput::Gap {
+                key,
+                session_id,
+                channel,
+            },
+        })
+    }
+}

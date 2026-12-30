@@ -69,27 +69,29 @@ pub async fn run() -> Result<(), Error> {
     let (stop, shutdown) = watch::channel(false);
     let mut tasks = JoinSet::new();
     let mut states = Vec::new();
-    let mut profiles = std::collections::HashMap::new();
-    if let Some(path) = std::env::var_os("WHALES_RESEARCH_PROFILES") {
-        let configurations: Vec<crate::ResearchProfile> =
-            serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
-        for entry in configurations {
-            if entry.flow.duration_ms != 1000
-                || entry.flow.step_ms != 1000
-                || entry.flow.available_at_ms < entry.flow.trained_until_ms
-                || entry.flow.trained_until_ms.rem_euclid(86_400_000) != 0
-                || entry.flow.key.symbol.is_empty()
-                || entry
-                    .tick_size
-                    .is_some_and(|tick| tick <= rust_decimal::Decimal::ZERO)
-                || profiles.insert(entry.flow.key.clone(), entry).is_some()
-            {
-                return Err(Error::Config(
-                    "Некорректный исследовательский профиль".into(),
-                ));
-            }
+    let configurations: Vec<crate::ResearchProfile> =
+        match std::env::var_os("WHALES_RESEARCH_PROFILES") {
+            Some(path) => serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?,
+            None => Vec::new(),
+        };
+    let profiles = profile_map(configurations.clone())?;
+    let journal_limit = (budget / 10).min(infrastructure::journal::format::MAX_BYTES);
+    let journal = match std::env::var_os("WHALES_RESEARCH_JOURNAL") {
+        Some(path) => Some(Arc::new(Mutex::new(
+            infrastructure::journal::writer::JournalWriter::create(
+                &PathBuf::from(path),
+                configurations,
+                journal_limit,
+                std::time::Instant::now(),
+            )?,
+        ))),
+        None if profiles.is_empty() => None,
+        None => {
+            return Err(Error::Config(
+                "WHALES_RESEARCH_PROFILES требует WHALES_RESEARCH_JOURNAL".into(),
+            ));
         }
-    }
+    };
     let ingest = Arc::new(crate::observation::command::ingest::handler::Handler::new(
         profiles,
     ));
@@ -106,10 +108,17 @@ pub async fn run() -> Result<(), Error> {
         if let Some(root) = config::option("BYBIT_HISTORY_ROOT") {
             config.archives = Some(PathBuf::from(root).join("archives"));
         }
-        config.budget = budget;
+        config.budget = if journal.is_some() {
+            budget.checked_sub(journal_limit).ok_or(Error::Integrity)?
+        } else {
+            budget
+        };
         config.archive_gate = archive_gate.clone();
         states.push(config.ready.clone());
-        tasks.spawn(crate::event_register::record(config, listener.clone()).in_current_span());
+        tasks.spawn(
+            crate::event_register::record_with_journal(config, listener.clone(), journal.clone())
+                .in_current_span(),
+        );
     }
     let uploader = history.as_ref().map(|history| {
         let history = history.clone();
@@ -170,7 +179,195 @@ pub async fn run() -> Result<(), Error> {
     {
         tracing::warn!("Закрытые сегменты останутся в очереди до следующего запуска");
     }
+    if let Some(journal) = journal
+        && outcome.is_ok()
+    {
+        outcome = journal.lock().map_err(|_| Error::Integrity)?.finish();
+    }
     outcome
+}
+
+fn profile_map(
+    configurations: Vec<crate::ResearchProfile>,
+) -> Result<std::collections::HashMap<crate::InstrumentKey, crate::ResearchProfile>, Error> {
+    let mut profiles = std::collections::HashMap::new();
+    for entry in configurations {
+        if entry.flow.duration_ms != 1000
+            || entry.flow.step_ms != 1000
+            || entry.flow.available_at_ms < entry.flow.trained_until_ms
+            || entry.flow.trained_until_ms.rem_euclid(86_400_000) != 0
+            || entry.flow.key.symbol.is_empty()
+            || entry
+                .tick_size
+                .is_some_and(|tick| tick <= rust_decimal::Decimal::ZERO)
+            || profiles.insert(entry.flow.key.clone(), entry).is_some()
+        {
+            return Err(Error::Config(
+                "Некорректный исследовательский профиль".into(),
+            ));
+        }
+    }
+    Ok(profiles)
+}
+
+#[derive(serde::Serialize)]
+pub struct JournalTransition {
+    pub sequence: u64,
+    pub key: crate::InstrumentKey,
+    pub session_id: uuid::Uuid,
+    pub transport_ready: bool,
+    pub book_quality: crate::Quality,
+    pub trades_quality: crate::Quality,
+    pub ticker_quality: crate::Quality,
+    pub liquidation_quality: crate::Quality,
+    pub heartbeat_quality: crate::Quality,
+    pub flow_usable: bool,
+    pub book_usable: bool,
+    pub request_book_recovery: bool,
+    pub late_trade: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct JournalReplayReport {
+    pub version: u32,
+    pub records: u64,
+    pub profile_sha256: String,
+    pub final_sha256: String,
+    pub raw_events_verified: Option<u64>,
+    pub raw_gaps_observed: Option<u64>,
+    pub observations: Vec<crate::ResearchObservation>,
+    pub transitions: Vec<JournalTransition>,
+}
+
+pub fn replay_research(path: PathBuf) -> Result<JournalReplayReport, Error> {
+    replay_research_with_archives(path, Vec::new())
+}
+
+pub fn replay_research_with_archives(
+    path: PathBuf,
+    segments: Vec<PathBuf>,
+) -> Result<JournalReplayReport, Error> {
+    use crate::observation::{
+        entity::archive_segment::archive_segment::Continuity,
+        port::replay_source::{ReplaySource, SourceEntry},
+    };
+    use infrastructure::journal::{format, reader::JournalReader};
+    let mut reader = JournalReader::open(&path)?;
+    let profiles = profile_map(std::mem::take(&mut reader.profiles))?;
+    let listener = crate::IngestListener::new(Arc::new(crate::IngestHandler::new(profiles)));
+    let origin = std::time::Instant::now();
+    let mut observations = Vec::new();
+    let mut transitions = Vec::new();
+    let verify_raw = !segments.is_empty();
+    let mut raw = std::collections::HashMap::new();
+    let mut raw_gaps = 0u64;
+    let mut raw_verified = 0u64;
+    let mut continuity = Continuity::default();
+    let source = ArchiveReplay(None);
+    for segment in segments {
+        for entry in source.read(&segment) {
+            match entry {
+                SourceEntry::Boundary(boundary) => {
+                    if continuity.observe(boundary).is_some() {
+                        raw_gaps = raw_gaps.checked_add(1).ok_or(Error::Integrity)?;
+                    }
+                }
+                SourceEntry::Gap { venue: None, .. } => return Err(Error::Integrity),
+                SourceEntry::Gap { .. } => {
+                    raw_gaps = raw_gaps.checked_add(1).ok_or(Error::Integrity)?
+                }
+                SourceEntry::Event(event) => {
+                    let reference = (
+                        event.venue,
+                        event.session_id,
+                        event.frame_sequence,
+                        event.event_index,
+                    );
+                    if raw.len() as u64 >= format::MAX_RECORDS
+                        || raw
+                            .insert(reference, format::digest(event.as_ref())?)
+                            .is_some()
+                    {
+                        return Err(Error::Integrity);
+                    }
+                }
+            }
+        }
+    }
+    while let Some(record) = reader.read_next()? {
+        if verify_raw && let Some(event) = record.input.event() {
+            let reference = (
+                event.venue,
+                event.session_id,
+                event.frame_sequence,
+                event.event_index,
+            );
+            if raw.remove(&reference) != Some(format::digest(event)?) {
+                return Err(Error::Archive(format!(
+                    "Нет совпадающего сырого кадра для записи {}",
+                    record.sequence
+                )));
+            }
+            raw_verified = raw_verified.checked_add(1).ok_or(Error::Integrity)?;
+        }
+        let result = listener.listen(record.input.restore(origin)?)?;
+        if format::digest(&result)? != record.result_sha256 {
+            return Err(Error::Archive(format!(
+                "Результат replay отличается на записи {}",
+                record.sequence
+            )));
+        }
+        if observations
+            .len()
+            .saturating_add(result.research_observations.len())
+            > format::MAX_OBSERVATIONS
+        {
+            return Err(Error::Capacity);
+        }
+        if result.changed
+            || result.reason.is_some()
+            || result.request_book_recovery
+            || result.research_late_trade
+        {
+            if transitions.len() >= format::MAX_OBSERVATIONS {
+                return Err(Error::Capacity);
+            }
+            transitions.push(JournalTransition {
+                sequence: record.sequence,
+                key: result.key,
+                session_id: result.session_id,
+                transport_ready: result.transport_ready,
+                book_quality: result.book_quality,
+                trades_quality: result.trades_quality,
+                ticker_quality: result.ticker_quality,
+                liquidation_quality: result.liquidation_quality,
+                heartbeat_quality: result.heartbeat_quality,
+                flow_usable: result.flow_usable,
+                book_usable: result.book_usable,
+                request_book_recovery: result.request_book_recovery,
+                late_trade: result.research_late_trade,
+                reason: result.reason,
+            });
+        }
+        observations.extend(result.research_observations);
+    }
+    if verify_raw && !raw.is_empty() {
+        return Err(Error::Archive(
+            "В сыром архиве есть события, отсутствующие в журнале".into(),
+        ));
+    }
+    let (records, final_sha256) = reader.verified_summary()?;
+    Ok(JournalReplayReport {
+        version: format::VERSION,
+        records,
+        profile_sha256: reader.profile_sha256,
+        final_sha256,
+        raw_events_verified: verify_raw.then_some(raw_verified),
+        raw_gaps_observed: verify_raw.then_some(raw_gaps),
+        observations,
+        transitions,
+    })
 }
 
 pub fn replay(input: crate::ReplayInput) -> Result<crate::ReplayReport, Error> {

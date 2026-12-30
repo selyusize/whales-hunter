@@ -418,6 +418,11 @@ impl Handler {
                     .any(|signal| signal.detector == Detector::Net)
                     .then(|| impact::impact_assessment(&window, &research.books));
                 research_observations.push(ResearchObservation {
+                    id: ResearchObservation::identity(
+                        &research.config,
+                        state.session_id,
+                        window.start_ms(),
+                    )?,
                     key: key.clone(),
                     window_start_ms: window.start_ms(),
                     signals,

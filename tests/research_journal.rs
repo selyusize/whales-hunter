@@ -1,0 +1,345 @@
+use rust_decimal::Decimal;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use time::OffsetDateTime;
+use uuid::Uuid;
+use whales::{
+    Execution, FeedInput, FlowProfile, IngestHandler, IngestListener, InstrumentKey, JournalWriter,
+    MarketData, MarketEvent, MarketKind, MarketVenue, ResearchProfile, Side, SourceChannel, Trade,
+    journal_input, replay_research,
+};
+
+fn profile() -> ResearchProfile {
+    ResearchProfile {
+        flow: FlowProfile {
+            key: InstrumentKey {
+                venue: MarketVenue::Bybit,
+                market: MarketKind::LinearPerpetual,
+                symbol: "BTCUSDT".into(),
+            },
+            duration_ms: 1000,
+            step_ms: 1000,
+            trained_until_ms: 0,
+            available_at_ms: 0,
+            single: Some(Decimal::from(100)),
+            net: Some(Decimal::from(100)),
+        },
+        tick_size: Some(Decimal::ONE),
+    }
+}
+fn event(
+    session_id: Uuid,
+    origin: Instant,
+    at: i64,
+    executed_ms: i64,
+    id: u64,
+    side: Side,
+    price: u64,
+) -> FeedInput {
+    FeedInput::TimedEvent {
+        event: Box::new(MarketEvent {
+            venue: MarketVenue::Bybit,
+            provider_id: MarketVenue::Bybit,
+            market: MarketKind::LinearPerpetual,
+            symbol: "BTCUSDT".into(),
+            base: "BTC".into(),
+            quote: "USDT".into(),
+            session_id,
+            frame_sequence: id,
+            event_index: 0,
+            adapter_version: "fixture".into(),
+            received_at: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(at)),
+            exchange_at: None,
+            exchange_time_ms: Some(executed_ms),
+            exchange_sequence: Some(id),
+            data: MarketData::Trade(Trade {
+                execution: Execution::Individual,
+                id: id.to_string(),
+                side,
+                price: Decimal::from(price),
+                qty: Decimal::ONE,
+                executed_at_ms: executed_ms,
+                block_trade: Some(false),
+            }),
+        }),
+        at: origin + Duration::from_millis(at as u64),
+    }
+}
+#[test]
+fn journal_replays_controls_profile_and_exact_observation() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("research.ndjson");
+    let profile = profile();
+    let key = profile.flow.key.clone();
+    let origin = Instant::now();
+    let session = Uuid::nil();
+    let listener = IngestListener::new(Arc::new(IngestHandler::new(
+        [(key.clone(), profile.clone())].into(),
+    )));
+    let mut journal = JournalWriter::create(&path, vec![profile], 1_000_000, origin)?;
+    let inputs = vec![
+        FeedInput::Begin {
+            key: key.clone(),
+            session_id: session,
+        },
+        FeedInput::SubscribedAt {
+            key: key.clone(),
+            session_id: session,
+            at: origin,
+        },
+        event(session, origin, 500, 500, 1, Side::Buy, 50),
+        event(session, origin, 1100, 1100, 2, Side::Buy, 200),
+        FeedInput::Tick {
+            key: key.clone(),
+            session_id: session,
+            at: origin + Duration::from_millis(2800),
+        },
+        event(session, origin, 2900, 1500, 3, Side::Sell, 500),
+        FeedInput::Gap {
+            key: key.clone(),
+            session_id: session,
+            channel: SourceChannel::Book,
+        },
+        FeedInput::End {
+            key,
+            session_id: session,
+        },
+    ];
+    let mut live = Vec::new();
+    for input in inputs {
+        let result = journal_input(&mut journal, &listener, input)?;
+        live.extend(result.research_observations);
+    }
+    assert_eq!(live.len(), 1);
+    assert!(!live[0].id.is_empty());
+    assert_eq!(live[0].signals[0].available_at_ms, 2800);
+    journal.finish()?;
+    let replay = replay_research(path.clone())?;
+    assert_eq!(replay.records, 8);
+    assert!(replay.transitions.iter().any(|entry| entry.late_trade));
+    assert!(
+        replay
+            .transitions
+            .iter()
+            .any(|entry| entry.book_quality == whales::Quality::Degraded)
+    );
+    assert_eq!(
+        serde_json::to_value(&replay.observations)?,
+        serde_json::to_value(&live)?
+    );
+    let command = std::process::Command::new(env!("CARGO_BIN_EXE_whales"))
+        .arg("replay-research")
+        .arg(&path)
+        .output()?;
+    assert!(
+        command.status.success(),
+        "{}",
+        String::from_utf8_lossy(&command.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&command.stdout)?["observations"],
+        serde_json::to_value(&live)?
+    );
+    Ok(())
+}
+#[test]
+fn journal_rejects_truncation_tampering_and_old_raw() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("capture.ndjson");
+    let profile = profile();
+    let key = profile.flow.key.clone();
+    let origin = Instant::now();
+    let listener = IngestListener::new(Arc::new(IngestHandler::new(
+        [(key.clone(), profile.clone())].into(),
+    )));
+    let mut journal = JournalWriter::create(&path, vec![profile], 1_000_000, origin)?;
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::Begin {
+            key,
+            session_id: Uuid::nil(),
+        },
+    )?;
+    assert!(replay_research(path.clone()).is_err());
+    journal.finish()?;
+    let original = std::fs::read_to_string(&path)?;
+    std::fs::write(&path, original.replace("BTCUSDT", "ETHUSDT"))?;
+    assert!(replay_research(path.clone()).is_err());
+    std::fs::write(&path, "{\"payload\":\"old raw\"}\n")?;
+    assert!(replay_research(path).is_err());
+    Ok(())
+}
+
+#[test]
+fn valid_chain_but_wrong_ingest_result_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("wrong.ndjson");
+    let profile = profile();
+    let key = profile.flow.key.clone();
+    let origin = Instant::now();
+    let mut journal = JournalWriter::create(&path, vec![profile], 1_000_000, origin)?;
+    let captured = journal.capture(&FeedInput::Begin {
+        key,
+        session_id: Uuid::nil(),
+    })?;
+    journal.append(captured, &"not the result")?;
+    journal.finish()?;
+    assert!(replay_research(path).is_err());
+    Ok(())
+}
+
+#[test]
+fn capacity_failure_cannot_create_a_complete_journal() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("header.ndjson");
+    let limited = dir.path().join("limited.ndjson");
+    let profile = profile();
+    let key = profile.flow.key.clone();
+    let origin = Instant::now();
+    let _header = JournalWriter::create(&first, vec![profile.clone()], 1_000_000, origin)?;
+    let header_len = std::fs::metadata(first)?.len();
+    let mut journal =
+        JournalWriter::create(&limited, vec![profile.clone()], header_len + 1, origin)?;
+    let listener = IngestListener::new(Arc::new(IngestHandler::new(
+        [(key.clone(), profile)].into(),
+    )));
+    assert!(
+        journal_input(
+            &mut journal,
+            &listener,
+            FeedInput::Begin {
+                key,
+                session_id: Uuid::nil()
+            }
+        )
+        .is_err()
+    );
+    assert!(journal.finish().is_err());
+    assert!(replay_research(limited).is_err());
+    Ok(())
+}
+
+#[allow(dead_code)]
+mod common;
+
+#[test]
+fn raw_capture_and_journal_reproduce_book_impact_and_id() -> Result<(), Box<dyn std::error::Error>>
+{
+    use serde_json::json;
+    use whales::{ReplayEntry, ReplayInput, Venue, replay, replay_research_with_archives};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("control.ndjson");
+    let payloads = vec![
+        json!({"topic":"publicTrade.BTCUSDT","ts":500,"data":[{"i":"1","T":500,"s":"BTCUSDT","S":"Buy","p":"50","v":"1","seq":1,"BT":false}]}),
+        json!({"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1500,"cts":1400,"data":{"s":"BTCUSDT","u":1,"seq":2,"b":[["99","10"]],"a":[["100","9"]]}}),
+        json!({"topic":"publicTrade.BTCUSDT","ts":2500,"data":[{"i":"3","T":2100,"s":"BTCUSDT","S":"Buy","p":"100","v":"2","seq":3,"BT":false}]}),
+        json!({"topic":"orderbook.50.BTCUSDT","type":"delta","ts":3500,"cts":2600,"data":{"s":"BTCUSDT","u":2,"seq":4,"b":[["99","13"]],"a":[["100","7"]]}}),
+        json!({"topic":"publicTrade.BTCUSDT","ts":4500,"data":[{"i":"5","T":2700,"s":"BTCUSDT","S":"Sell","p":"100","v":"3","seq":5,"BT":false}]}),
+    ];
+    let raw = common::archive_at(
+        dir.path(),
+        Venue::Bybit,
+        "shutdown",
+        &payloads,
+        OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(500),
+    )?;
+    let decoded = replay(ReplayInput {
+        segments: vec![raw.clone()],
+    })?;
+    let profile = profile();
+    let key = profile.flow.key.clone();
+    let origin = Instant::now();
+    let session = Uuid::nil();
+    let listener = IngestListener::new(Arc::new(IngestHandler::new(
+        [(key.clone(), profile.clone())].into(),
+    )));
+    let mut journal = JournalWriter::create(&path, vec![profile], 1_000_000, origin)?;
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::Begin {
+            key: key.clone(),
+            session_id: session,
+        },
+    )?;
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::SubscribedAt {
+            key: key.clone(),
+            session_id: session,
+            at: origin,
+        },
+    )?;
+    let mut live = Vec::new();
+    for entry in decoded.entries {
+        let ReplayEntry::Event { event } = entry else {
+            return Err("unexpected gap".into());
+        };
+        let at = i64::try_from(
+            event
+                .received_at
+                .ok_or("received_at")?
+                .unix_timestamp_nanos()
+                / 1_000_000,
+        )?;
+        if at == 4500 {
+            let close = journal_input(
+                &mut journal,
+                &listener,
+                FeedInput::Tick {
+                    key: key.clone(),
+                    session_id: session,
+                    at: origin + Duration::from_millis(3800),
+                },
+            )?;
+            live.extend(close.research_observations);
+        }
+        let result = journal_input(
+            &mut journal,
+            &listener,
+            FeedInput::TimedEvent {
+                event,
+                at: origin + Duration::from_millis(at as u64),
+            },
+        )?;
+        live.extend(result.research_observations);
+    }
+    journal_input(
+        &mut journal,
+        &listener,
+        FeedInput::End {
+            key,
+            session_id: session,
+        },
+    )?;
+    journal.finish()?;
+    assert_eq!(live.len(), 1);
+    let impact = live[0]
+        .impact
+        .as_ref()
+        .and_then(|assessment| assessment.impact.as_ref())
+        .ok_or("impact")?;
+    assert_eq!(impact.ofi, Decimal::from(5));
+    let report = replay_research_with_archives(path.clone(), vec![raw])?;
+    assert_eq!(report.raw_events_verified, Some(5));
+    assert_eq!(report.raw_gaps_observed, Some(0));
+    assert_eq!(
+        serde_json::to_value(report.observations)?,
+        serde_json::to_value(&live)?
+    );
+    let incompatible = tempfile::tempdir()?;
+    let incorrect = common::archive_at(
+        incompatible.path(),
+        Venue::Bybit,
+        "shutdown",
+        &payloads[..4],
+        OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(500),
+    )?;
+    assert!(replay_research_with_archives(path, vec![incorrect]).is_err());
+    Ok(())
+}

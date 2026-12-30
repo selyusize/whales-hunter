@@ -115,6 +115,19 @@ async fn main() -> Result<(), whales::Error> {
         println!();
         return Ok(());
     }
+    if operation.as_deref() == Some("replay-research") {
+        let mut args = std::env::args_os().skip(2);
+        let path = args.next().ok_or_else(|| {
+            whales::Error::Config("replay-research JOURNAL [RAW_SEGMENTS...]".into())
+        })?;
+        let report = whales::replay_research_with_archives(
+            std::path::PathBuf::from(path),
+            args.map(std::path::PathBuf::from).collect(),
+        )?;
+        serde_json::to_writer(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
     if operation.as_deref() == Some("replay") {
         let history = std::env::args_os()
             .nth(2)

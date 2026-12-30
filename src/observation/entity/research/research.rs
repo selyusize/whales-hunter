@@ -13,7 +13,9 @@ use crate::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Instant};
+use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ResearchProfile {
@@ -23,6 +25,7 @@ pub struct ResearchProfile {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ResearchObservation {
+    pub id: String,
     pub key: InstrumentKey,
     pub window_start_ms: i64,
     pub signals: Vec<Signal>,
@@ -30,6 +33,21 @@ pub struct ResearchObservation {
     pub unknown_block_notional: Decimal,
     pub impact: Option<ImpactAssessment>,
     pub context: Context,
+}
+
+impl ResearchObservation {
+    pub fn identity(
+        profile: &ResearchProfile,
+        session: Uuid,
+        start_ms: i64,
+    ) -> Result<String, Error> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            "whales-research-v1",
+            profile,
+            session,
+            start_ms,
+        ))?)))
+    }
 }
 
 pub(crate) struct ResearchState {

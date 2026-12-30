@@ -2,7 +2,7 @@ use crate::observation::entity::market_event::market_event::{BookUpdate, UpdateK
 use rust_decimal::Decimal;
 use std::{collections::BTreeMap, sync::Arc};
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct BookState {
     pub bids: Arc<BTreeMap<Decimal, Decimal>>,
     pub asks: Arc<BTreeMap<Decimal, Decimal>>,

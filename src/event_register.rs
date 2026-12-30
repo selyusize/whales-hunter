@@ -1,12 +1,46 @@
 use crate::{
-    Error, RecorderConfig, infrastructure::stream,
+    Error, FeedInput, IngestResult, RecorderConfig,
+    infrastructure::{journal::writer::JournalWriter, stream},
     listener::observation::receive_frame::handler::Listener,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+pub fn journal_input(
+    journal: &mut JournalWriter,
+    listener: &Listener,
+    input: FeedInput,
+) -> Result<IngestResult, Error> {
+    let result = (|| {
+        let captured = journal.capture(&input)?;
+        let result = listener.listen(input)?;
+        journal.append(captured, &result)?;
+        Ok(result)
+    })();
+    if result.is_err() {
+        journal.invalidate();
+    }
+    result
+}
 
 pub async fn record(config: RecorderConfig, listener: Arc<Listener>) -> Result<(), Error> {
+    record_with_journal(config, listener, None).await
+}
+
+pub async fn record_with_journal(
+    config: RecorderConfig,
+    listener: Arc<Listener>,
+    journal: Option<Arc<Mutex<JournalWriter>>>,
+) -> Result<(), Error> {
     let sink = Arc::new(move |input| {
-        let result = listener.listen(input)?;
+        let result = if let Some(journal) = &journal {
+            journal_input(
+                &mut *journal.lock().map_err(|_| Error::Integrity)?,
+                &listener,
+                input,
+            )?
+        } else {
+            listener.listen(input)?
+        };
         if result.changed {
             tracing::info!(
                 venue=?result.key.venue, market=?result.key.market, symbol=%result.key.symbol,
