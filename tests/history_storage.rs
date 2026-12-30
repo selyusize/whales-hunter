@@ -746,6 +746,12 @@ async fn rotated_control_is_one_verified_history_item() -> Result {
         remote.list().await?.len(),
         index["parts"].as_array().ok_or("parts")?.len()
     );
+    let stray = target.path().join(format!("{key}.009999"));
+    fs::write(&stray, b"unexpected")?;
+    assert_eq!(sync.sync_pending().await?.conflicts, [key]);
+    assert!(remote.read("live/split.control.manifest").await?.is_none());
+    assert_eq!(fs::read(&stray)?, b"unexpected");
+    fs::remove_file(stray)?;
     assert_eq!(sync.sync_pending().await?.matched, [key]);
     let remote_path = target.path().join(key);
     assert_eq!(
@@ -788,7 +794,18 @@ async fn rotated_control_is_one_verified_history_item() -> Result {
     assert_eq!(fs::read(&manifest)?, bytes);
     fs::remove_file(&manifest)?;
     fs::remove_file(&middle)?;
+    let orphan = live.join("orphan.control.ndjson");
+    fs::write(orphan.with_added_extension("000001"), b"tail")?;
+    fs::write(orphan.with_added_extension("000002"), b"end")?;
     assert!(cmd.output()?.status.success());
+    assert!(orphan.with_extension("gap").exists());
+    let marker: Value = serde_json::from_slice(&fs::read(orphan.with_extension("gap"))?)?;
+    assert_eq!(marker["observed_bytes"], 7);
+    let marker: Value = serde_json::from_slice(&fs::read(path.with_extension("gap"))?)?;
+    assert_eq!(
+        marker["observed_bytes"],
+        index["stored_bytes"].as_u64().ok_or("bytes")? - original.len() as u64
+    );
     assert!(!manifest.exists());
     assert!(path.with_extension("gap").exists());
     assert!(other.exists());

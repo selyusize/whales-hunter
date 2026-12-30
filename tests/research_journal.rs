@@ -232,7 +232,7 @@ fn raw_capture_and_journal_reproduce_book_impact_and_id() -> Result<(), Box<dyn 
     use serde_json::json;
     use whales::{ReplayEntry, ReplayInput, Venue, replay, replay_research_with_archives};
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("control.ndjson");
+    let path = dir.path().join("impact.control.ndjson");
     let payloads = vec![
         json!({"topic":"publicTrade.BTCUSDT","ts":500,"data":[{"i":"1","T":500,"s":"BTCUSDT","S":"Buy","p":"50","v":"1","seq":1,"BT":false}]}),
         json!({"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1500,"cts":1400,"data":{"s":"BTCUSDT","u":1,"seq":2,"b":[["99","10"]],"a":[["100","9"]]}}),
@@ -257,7 +257,8 @@ fn raw_capture_and_journal_reproduce_book_impact_and_id() -> Result<(), Box<dyn 
     let listener = IngestListener::new(Arc::new(IngestHandler::new(
         [(key.clone(), profile.clone())].into(),
     )));
-    let mut journal = JournalWriter::create(&path, vec![profile], 1_000_000, origin)?;
+    let mut journal =
+        JournalWriter::create_rotating(&path, vec![profile], 1_000_000, 2048, origin)?;
     journal_input(
         &mut journal,
         &listener,
@@ -318,6 +319,7 @@ fn raw_capture_and_journal_reproduce_book_impact_and_id() -> Result<(), Box<dyn 
         },
     )?;
     journal.finish()?;
+    assert!(path.with_added_extension("000001").is_file());
     assert_eq!(live.len(), 1);
     let impact = live[0]
         .impact

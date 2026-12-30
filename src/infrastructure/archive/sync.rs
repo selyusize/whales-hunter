@@ -189,6 +189,9 @@ impl<'a> HistorySync<'a> {
         let created =
             journal_catalog::read_verified(self.local, &manifest, Some(self.remote)).await?;
         journal_catalog::read_verified(self.remote, &manifest, None).await?;
+        if !manifest.layout_matches(&self.remote.list().await?) {
+            return Err(StorageError::Integrity);
+        }
         if remote_manifest.is_none() {
             self.remote
                 .create(&journal_catalog::manifest_key(key)?, canonical)

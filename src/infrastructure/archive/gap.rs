@@ -186,11 +186,11 @@ pub(super) async fn read_marker(
     Ok(Some(bytes))
 }
 
-pub(super) fn mark_unfinished_journal(path: &Path) -> Result<(), Error> {
+pub(super) fn mark_unfinished_journal(path: &Path, observed_bytes: u64) -> Result<(), Error> {
     write_gap(
         &path.with_extension("gap"),
         Reason::UnfinishedJournal,
-        Some(fs::metadata(path)?.len()),
+        Some(observed_bytes),
     )
 }
 

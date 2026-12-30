@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 const MAX_SESSIONS: usize = 32768;
 pub(super) type RawRanges = BTreeMap<(MarketVenue, Uuid), Vec<(u64, u64)>>;
-const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
+// Включает до 8192 ключей частей помимо таблицы сессий.
+const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 pub(super) const SUFFIX: &str = ".control.ndjson";
 pub(super) const MANIFEST_SUFFIX: &str = ".control.manifest";
 
@@ -266,11 +267,17 @@ impl JournalManifest {
     }
 
     pub(super) fn layout_matches(&self, names: &[String]) -> bool {
-        names
+        let actual: HashSet<_> = names
             .iter()
+            .map(String::as_str)
             .filter(|name| part_base(name) == Some(self.key.as_str()))
-            .count()
-            == self.parts.len().saturating_sub(1)
+            .collect();
+        actual.len() == self.parts.len().saturating_sub(1)
+            && self
+                .parts
+                .iter()
+                .skip(1)
+                .all(|p| actual.contains(p.key.as_str()))
     }
 }
 
@@ -481,24 +488,77 @@ pub(crate) fn close(path: &Path) -> Result<(), Error> {
 }
 
 pub(crate) fn recover(dir: &Path) -> Result<(), Error> {
+    let mut journals = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() || !entry.file_name().to_string_lossy().ends_with(SUFFIX) {
+        if !entry.file_type()?.is_file() {
             continue;
         }
-        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let base = part_base(name).unwrap_or(name);
+        if base.ends_with(SUFFIX) {
+            let bytes = journals.entry(dir.join(base)).or_insert(0u64);
+            *bytes = bytes
+                .checked_add(entry.metadata()?.len())
+                .ok_or(Error::Capacity)?;
+        }
+    }
+    for (path, observed_bytes) in journals {
         if path.with_extension("manifest").try_exists()?
             || path.with_extension("gap").try_exists()?
         {
             continue;
         }
-        match scan_files(&path, None, |_| Ok(())) {
-            Ok(manifest) => publish(&path, &manifest)?,
+        match close(&path) {
+            Ok(()) => {}
             Err(Error::Integrity | Error::Json(_) | Error::Capacity) => {
-                mark_unfinished_journal(&path)?
+                mark_unfinished_journal(&path, observed_bytes)?
             }
             Err(error) => return Err(error),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_budget_fits_all_sessions_and_parts() -> Result<(), Error> {
+        let session = SessionRef {
+            venue: MarketVenue::Hyperliquid,
+            session_id: Uuid::nil(),
+            first_event_frame: Some(u64::MAX),
+            last_event_frame: Some(u64::MAX),
+            normalized_events: format::MAX_RECORDS,
+            subscribed: false,
+            inputs: format::MAX_RECORDS,
+        };
+        let key = format!("live/{}.control.ndjson", "a".repeat(233));
+        let part = Part {
+            key: part_key(&key, format::MAX_PARTS - 1),
+            stored_bytes: format::MAX_BYTES,
+            sha256: "a".repeat(64),
+            records_through: format::MAX_RECORDS,
+            chain_sha256: "a".repeat(64),
+        };
+        let manifest = JournalManifest {
+            version: 2,
+            key,
+            stored_bytes: format::MAX_BYTES,
+            sha256: "a".repeat(64),
+            profile_sha256: "a".repeat(64),
+            records: format::MAX_RECORDS,
+            chain_sha256: "a".repeat(64),
+            sessions: vec![],
+            parts: vec![],
+        };
+        let upper_bound = serde_json::to_vec(&manifest)?.len()
+            + (serde_json::to_vec(&session)?.len() + 1) * MAX_SESSIONS
+            + (serde_json::to_vec(&part)?.len() + 1) * format::MAX_PARTS;
+        assert!(upper_bound as u64 <= MAX_MANIFEST, "{upper_bound}");
+        Ok(())
+    }
 }
