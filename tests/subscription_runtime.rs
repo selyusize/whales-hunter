@@ -291,3 +291,409 @@ async fn rejected_ack_never_produces_a_candidate_or_a_closed_control_journal()
     assert_eq!(whales::read_segment(&segments[0])?.len(), 1);
     Ok(())
 }
+
+fn runtime_catalog() -> ProfileCatalog {
+    ProfileCatalog::new(vec![(
+        "flow".into(),
+        ResearchProfile {
+            flow: FlowProfile {
+                key: InstrumentKey {
+                    venue: MarketVenue::Bybit,
+                    market: MarketKind::LinearPerpetual,
+                    symbol: "BTCUSDT".into(),
+                },
+                duration_ms: 1000,
+                step_ms: 1000,
+                trained_until_ms: 0,
+                available_at_ms: 0,
+                single: None,
+                net: Some(Decimal::ONE),
+            },
+            tick_size: None,
+        },
+    )])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn bybit_runtime_does_not_confirm_disabled_foreign_venue()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Bybit,
+        format!("ws://{}", tcp.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let journal = JournalWriter::create(
+        &dir.path().join("foreign.ndjson"),
+        vec![],
+        1_000_000,
+        Instant::now(),
+    )?;
+    let (tx, snapshots) = mpsc::channel(8);
+    let (notices, mut rx) = mpsc::channel(8);
+    let task = tokio::spawn(run_bybit_application(
+        config,
+        runtime_catalog(),
+        snapshots,
+        journal,
+        notices,
+    ));
+    let _socket = accept_async(timeout(Duration::from_secs(3), tcp.accept()).await??.0).await?;
+    let request: PutRequest = serde_json::from_value(
+        json!({"expected_revision":0,"spec":{"enabled":false,"venue":"binance","market":"linear","symbols":["BTCUSDT"],"profile":"flow","events":["observation.flow_burst.v1"],"required_quality":"complete","max_age_ms":2000}}),
+    )?;
+    let foreign = Declaration::next(
+        None,
+        &Principal::new("foreign".into(), false)?,
+        "foreign",
+        0,
+        request.spec,
+    )?;
+    tx.send(vec![foreign]).await?;
+    assert!(
+        timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err(),
+        "Bybit cannot confirm another venue's disabled declaration"
+    );
+    shutdown_tx.send(true)?;
+    task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires fresh explicitly configured disposable local Postgres database"]
+async fn database_polling_confirms_only_after_real_application_and_stops_on_loss()
+-> Result<(), Box<dyn std::error::Error>> {
+    use deadpool_postgres::{Manager, Pool, Runtime};
+    use std::{str::FromStr, sync::Arc};
+    use tokio_postgres::{Config, NoTls, config::Host};
+    use whales::subscriptions::{
+        Command, GetFetcher, GetQuery, PostgresApplicationRepository,
+        PostgresSubscriptionRepository, SetHandler, run_bybit_application_with_repository,
+    };
+
+    let owner = Config::from_str(&std::env::var("WHALES_TEST_PG_DSN")?)?;
+    let app = Config::from_str(&std::env::var("WHALES_TEST_PG_APP_DSN")?)?;
+    for cfg in [&owner, &app] {
+        assert!(
+            cfg.get_dbname()
+                .is_some_and(|db| db.starts_with("whales_test_"))
+        );
+        assert!(matches!(cfg.get_hosts(), [Host::Tcp(s)] if s=="127.0.0.1"));
+        assert!(cfg.get_hostaddrs().is_empty());
+        assert_eq!(cfg.get_ports().len(), 1);
+    }
+    assert!(matches!(
+        owner.get_user(),
+        Some("whales_owner" | "test_owner")
+    ));
+    assert_eq!(app.get_user(), Some("whales_app"));
+    assert_eq!(owner.get_dbname(), app.get_dbname());
+    assert_eq!(owner.get_ports(), app.get_ports());
+    let pool = |cfg| {
+        Pool::builder(Manager::new(cfg, NoTls))
+            .max_size(4)
+            .runtime(Runtime::Tokio1)
+            .build()
+            .unwrap()
+    };
+    let owner_pool = pool(owner);
+    let db = owner_pool.get().await?;
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM whales.subscriptions", &[])
+            .await?
+            .get::<_, i64>(0),
+        0
+    );
+    db.batch_execute("CREATE ROLE whales_apply LOGIN PASSWORD 'local-apply' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION").await?;
+    db.batch_execute(include_str!(
+        "../migrations/004_subscription_application.sql"
+    ))
+    .await?;
+    let mut apply = app.clone();
+    apply.user("whales_apply").password("local-apply");
+    let repository = Arc::new(PostgresApplicationRepository::new(pool(apply)));
+    let api = PostgresSubscriptionRepository::new(pool(app));
+    let set = SetHandler::new(&api);
+    let get = GetFetcher::new(&api);
+    let query = |id: &str, revision| GetQuery {
+        principal: Principal::new(id.into(), false).unwrap(),
+        id: id.into(),
+        revision,
+    };
+    let create = |id: &str, enabled: bool| {
+        let request: PutRequest = serde_json::from_value(json!({"expected_revision":0,"spec":{"enabled":enabled,"venue":"bybit","market":"linear","symbols":["BTCUSDT"],"profile":"flow","events":["observation.flow_burst.v1"],"required_quality":"complete","max_age_ms":2000}})).unwrap();
+        Command {
+            principal: Principal::new(id.into(), false).unwrap(),
+            id: id.into(),
+            expected_revision: 0,
+            spec: request.spec,
+        }
+    };
+    let one = set.handle(create("one", true)).await?;
+    let two = set.handle(create("two", true)).await?;
+    let mut foreign = create("foreign", false);
+    foreign.spec.venue = MarketVenue::Binance;
+    set.handle(foreign).await?;
+
+    let dir = tempfile::tempdir()?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Bybit,
+        format!("ws://{}", tcp.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let path = dir.path().join("db.ndjson");
+    let journal = JournalWriter::create(&path, vec![], 1_000_000, Instant::now())?;
+    let (notices, mut rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_bybit_application_with_repository(
+        config,
+        runtime_catalog(),
+        repository,
+        journal,
+        notices,
+    ));
+    let mut socket = accept_async(timeout(Duration::from_secs(3), tcp.accept()).await??.0).await?;
+    let wire: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .unwrap()?
+            .to_text()?,
+    )?;
+    assert_eq!(wire["op"], "subscribe");
+    assert_eq!(get.fetch(query("one", None)).await?.applied_revision, None);
+    assert_eq!(get.fetch(query("two", None)).await?.applied_revision, None);
+    assert!(
+        timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
+    socket
+        .send(Message::text(
+            json!({"op":"subscribe","success":true,"req_id":wire["req_id"]}).to_string(),
+        ))
+        .await?;
+    candidates(&mut rx, &[("one", 1), ("two", 1)]).await;
+    assert_eq!(
+        get.fetch(query("one", None)).await?.applied_revision,
+        Some(1)
+    );
+    assert_eq!(
+        get.fetch(query("two", None)).await?.applied_revision,
+        Some(1)
+    );
+    assert_eq!(
+        get.fetch(query("foreign", None)).await?.applied_revision,
+        None
+    );
+    let repeated = set.handle(create("one", true)).await?;
+    assert_eq!(repeated.desired_revision, 1);
+    assert!(
+        timeout(Duration::from_millis(1300), socket.next())
+            .await
+            .is_err(),
+        "duplicate physical subscribe"
+    );
+    let mut off = one.spec.clone();
+    off.enabled = false;
+    set.handle(Command {
+        principal: Principal::new("one".into(), false)?,
+        id: "one".into(),
+        expected_revision: 1,
+        spec: off,
+    })
+    .await?;
+    candidates(&mut rx, &[("one", 2), ("two", 1)]).await;
+    assert_eq!(
+        get.fetch(query("one", None)).await?.applied_revision,
+        Some(2)
+    );
+    assert!(
+        timeout(Duration::from_millis(200), socket.next())
+            .await
+            .is_err(),
+        "other subscriber still needs feed"
+    );
+    let mut off = two.spec.clone();
+    off.enabled = false;
+    set.handle(Command {
+        principal: Principal::new("two".into(), false)?,
+        id: "two".into(),
+        expected_revision: 1,
+        spec: off,
+    })
+    .await?;
+    let wire: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .unwrap()?
+            .to_text()?,
+    )?;
+    assert_eq!(wire["op"], "unsubscribe");
+    assert_eq!(
+        get.fetch(query("two", None)).await?.applied_revision,
+        Some(1)
+    );
+    socket
+        .send(Message::text(
+            json!({"op":"unsubscribe","success":true,"req_id":wire["req_id"]}).to_string(),
+        ))
+        .await?;
+    candidates(&mut rx, &[("one", 2), ("two", 2)]).await;
+    assert_eq!(
+        get.fetch(query("two", None)).await?.applied_revision,
+        Some(2)
+    );
+    assert_eq!(get.fetch(query("two", Some(1))).await?.spec, two.spec);
+
+    set.handle(Command {
+        principal: Principal::new("one".into(), false)?,
+        id: "one".into(),
+        expected_revision: 2,
+        spec: one.spec,
+    })
+    .await?;
+    let wire: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .unwrap()?
+            .to_text()?,
+    )?;
+    assert_eq!(wire["op"], "subscribe");
+    assert_eq!(
+        get.fetch(query("one", None)).await?.applied_revision,
+        Some(2)
+    );
+    socket
+        .send(Message::text(
+            json!({"op":"subscribe","success":true,"req_id":wire["req_id"]}).to_string(),
+        ))
+        .await?;
+    candidates(&mut rx, &[("one", 3), ("two", 2)]).await;
+    assert_eq!(
+        get.fetch(query("one", None)).await?.applied_revision,
+        Some(3)
+    );
+    db.batch_execute("REVOKE SELECT ON whales.subscriptions FROM whales_apply")
+        .await?;
+    candidates(&mut rx, &[]).await;
+    assert!(timeout(Duration::from_secs(5), task).await??.is_err());
+    assert!(replay_research(path).is_err());
+    let last = get.fetch(query("one", None)).await?;
+    assert_eq!(last.applied_revision, Some(3));
+    assert_eq!(last.instruments[0].state, "unknown");
+    assert_eq!(
+        get.fetch(query("two", None)).await?.applied_revision,
+        Some(2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_confirmation_fails_closed_after_ack() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use whales::subscriptions::{
+        ConfirmRepository, Confirmation, Error, SnapshotRepository,
+        run_bybit_application_with_repository,
+    };
+    struct Stale {
+        declaration: Declaration,
+        attempts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SnapshotRepository for Stale {
+        async fn snapshot(&self) -> Result<Vec<Declaration>, Error> {
+            Ok(vec![self.declaration.clone()])
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ConfirmRepository for Stale {
+        async fn confirm(&self, _: Confirmation<'_>) -> Result<bool, Error> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Bybit,
+        format!("ws://{}", tcp.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let path = dir.path().join("stale.ndjson");
+    let journal = JournalWriter::create(&path, vec![], 1_000_000, Instant::now())?;
+    let repository = Arc::new(Stale {
+        declaration: declaration(None, "one", 0, true),
+        attempts: AtomicUsize::new(0),
+    });
+    let (notices, mut rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_bybit_application_with_repository(
+        config,
+        runtime_catalog(),
+        repository.clone(),
+        journal,
+        notices,
+    ));
+    let mut socket = accept_async(timeout(Duration::from_secs(3), tcp.accept()).await??.0).await?;
+    let wire: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .unwrap()?
+            .to_text()?,
+    )?;
+    assert_eq!(repository.attempts.load(Ordering::SeqCst), 0);
+    socket
+        .send(Message::text(
+            json!({"op":"subscribe","success":true,"req_id":wire["req_id"]}).to_string(),
+        ))
+        .await?;
+    assert!(timeout(Duration::from_secs(3), task).await??.is_err());
+    assert_eq!(repository.attempts.load(Ordering::SeqCst), 1);
+    assert!(rx.try_recv().is_err());
+    assert!(replay_research(path).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_without_initial_snapshot_expires() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Bybit,
+        format!("ws://{}", tcp.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let path = dir.path().join("no-snapshot.ndjson");
+    let journal = JournalWriter::create(&path, vec![], 1_000_000, Instant::now())?;
+    let (_tx, snapshots) = mpsc::channel(8);
+    let (notices, mut rx) = mpsc::channel(8);
+    let task = tokio::spawn(run_bybit_application(
+        config,
+        runtime_catalog(),
+        snapshots,
+        journal,
+        notices,
+    ));
+    let _socket = accept_async(timeout(Duration::from_secs(3), tcp.accept()).await??.0).await?;
+    assert!(timeout(Duration::from_secs(12), task).await??.is_err());
+    assert!(rx.try_recv().is_err());
+    assert!(replay_research(path).is_err());
+    Ok(())
+}

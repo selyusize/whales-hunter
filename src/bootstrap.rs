@@ -739,7 +739,78 @@ pub async fn run_bybit_application(
         .into_iter()
         .filter(|((key, _), _)| key.venue == crate::MarketVenue::Bybit)
         .collect();
-    let listener = Listener::new(Handler::new(Application::new(supported), catalog));
-    crate::event_register::subscription_runtime::run(config, listener, snapshots, journal, notices)
-        .await
+    let listener = Listener::new(Handler::new(Application::new(supported), catalog, None));
+    crate::event_register::subscription_runtime::run(
+        config,
+        listener,
+        crate::event_register::subscription_runtime::Snapshots::External(snapshots),
+        journal,
+        notices,
+    )
+    .await
+}
+
+pub async fn run_bybit_application_with_repository<R>(
+    config: crate::RecorderConfig,
+    catalog: crate::observation::entity::subscription::profile_catalog::ProfileCatalog,
+    repository: Arc<R>,
+    journal: crate::JournalWriter,
+    notices: tokio::sync::mpsc::Sender<
+        crate::event_register::subscription_runtime::ApplicationNotice,
+    >,
+) -> Result<(), Error>
+where
+    R: crate::observation::entity::subscription::repository::SnapshotRepository
+        + crate::observation::entity::subscription::repository::ConfirmRepository
+        + 'static,
+{
+    use crate::{
+        event_register::subscription_runtime::{self, Snapshots},
+        listener::observation::apply_subscription::handler::Listener,
+        observation::{
+            command::apply_subscriptions::handler::Handler,
+            entity::subscription::application::Application,
+            query::subscription_snapshot::fetcher::Fetcher,
+        },
+    };
+    let supported = catalog
+        .supported()
+        .into_iter()
+        .filter(|((key, _), _)| key.venue == crate::MarketVenue::Bybit)
+        .collect();
+    let listener = Listener::new(Handler::new(
+        Application::new(supported),
+        catalog,
+        Some(repository.clone()),
+    ));
+    let (sender, snapshots) = tokio::sync::mpsc::channel(1);
+    let poller = tokio::spawn(async move {
+        let fetcher = Fetcher::new(repository.as_ref());
+        loop {
+            let at = std::time::Instant::now();
+            let Ok(Ok(rows)) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), fetcher.fetch()).await
+            else {
+                return;
+            };
+            if sender.try_send((at, rows)).is_err() {
+                return;
+            }
+            tokio::select! {
+                _ = sender.closed() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+            }
+        }
+    });
+    let outcome = subscription_runtime::run(
+        config,
+        listener,
+        Snapshots::Captured(snapshots),
+        journal,
+        notices,
+    )
+    .await;
+    poller.abort();
+    let _ = poller.await;
+    outcome
 }

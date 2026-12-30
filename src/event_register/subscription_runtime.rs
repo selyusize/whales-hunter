@@ -25,6 +25,11 @@ pub enum ApplicationNotice {
     Closed { session: Uuid, reason: &'static str },
 }
 
+pub(crate) enum Snapshots {
+    External(mpsc::Receiver<Vec<Declaration>>),
+    Captured(mpsc::Receiver<(Instant, Vec<Declaration>)>),
+}
+
 struct Work {
     input: FeedInput,
     completion: Option<Request>,
@@ -50,7 +55,7 @@ fn enqueue(
 pub(crate) async fn run(
     config: RecorderConfig,
     application: Listener,
-    mut snapshots: mpsc::Receiver<Vec<Declaration>>,
+    mut snapshots: Snapshots,
     journal: JournalWriter,
     notices: mpsc::Sender<ApplicationNotice>,
 ) -> Result<(), Error> {
@@ -100,6 +105,7 @@ pub(crate) async fn run(
     let (commands, control) = mpsc::channel(16);
     let (transport_output, mut transport_notices) = mpsc::channel(CAPACITY);
     let transport = tokio::spawn(dynamic::run(config, control, transport_output, true));
+    let started_at = Instant::now();
     let mut snapshot_at = None::<Instant>;
     let mut session = None;
     let mut known = HashSet::new();
@@ -108,14 +114,26 @@ pub(crate) async fn run(
     let mut candidates = Vec::new();
     let outcome=async {
         loop {
-            if notices.is_closed() || snapshot_at.is_some_and(|at| at.elapsed() >= SNAPSHOT_LEASE) {
+            if notices.is_closed() || snapshot_at.unwrap_or(started_at).elapsed() >= SNAPSHOT_LEASE {
                 return Err(Error::Integrity);
             }
             let mut command=None;
             tokio::select! {
-                snapshot=snapshots.recv()=>{
-                    command=Some(Input::Snapshot(snapshot.ok_or(Error::Integrity)?));
-                    snapshot_at=Some(Instant::now());
+                _ = tokio::time::sleep_until((snapshot_at.unwrap_or(started_at) + SNAPSHOT_LEASE).into()) => {
+                    return Err(Error::Integrity);
+                }
+                snapshot=async {
+                    match &mut snapshots {
+                        Snapshots::External(rx) => rx.recv().await.map(|rows| (Instant::now(), rows)),
+                        Snapshots::Captured(rx) => rx.recv().await,
+                    }
+                }=>{
+                    let (at, rows)=snapshot.ok_or(Error::Integrity)?;
+                    if snapshot_at.unwrap_or(started_at).elapsed()>=SNAPSHOT_LEASE || at>Instant::now() || at.elapsed()>=SNAPSHOT_LEASE || snapshot_at.is_some_and(|previous| at<previous) {
+                        return Err(Error::Integrity);
+                    }
+                    command=Some(Input::Snapshot(rows));
+                    snapshot_at=Some(at);
                 }
                 next=transport_notices.recv()=>{
                     match next.ok_or(Error::Integrity)? {
@@ -193,7 +211,10 @@ pub(crate) async fn run(
                 }
             }
             if let Some(command)=command {
-                let update=application.listen(command).map_err(|_|Error::Integrity)?;
+                let deadline = (snapshot_at.unwrap_or(started_at) + SNAPSHOT_LEASE).min(Instant::now() + Duration::from_secs(2));
+                let update=tokio::time::timeout_at(deadline.into(), application.listen(command)).await
+                    .map_err(|_|Error::Integrity)?.map_err(|_|Error::Integrity)?;
+                if Instant::now()>=deadline { return Err(Error::Integrity); }
                 for planned in update.requests {
                     let request=planned.request;
                     match &request.operation {

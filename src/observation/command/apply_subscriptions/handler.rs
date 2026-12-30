@@ -2,27 +2,50 @@ use super::command::{Command, Declaration, Input, Operation, Planned, Update};
 use crate::{
     MarketVenue,
     observation::{
-        entity::subscription::{application::Application, profile_catalog::ProfileCatalog},
+        entity::subscription::{
+            application::Application, profile_catalog::ProfileCatalog,
+            repository::ConfirmRepository,
+        },
         error::SubscriptionError,
     },
 };
 
+struct State {
+    application: Application,
+    snapshot: Option<Vec<Declaration>>,
+    confirmed: Vec<(String, u64)>,
+}
+
 pub struct Handler {
-    state: std::sync::Mutex<(Application, Option<Vec<Declaration>>)>,
+    state: tokio::sync::Mutex<State>,
+    confirmer: Option<std::sync::Arc<dyn ConfirmRepository>>,
     catalog: ProfileCatalog,
 }
 
 impl Handler {
-    pub fn new(application: Application, catalog: ProfileCatalog) -> Self {
+    pub fn new(
+        application: Application,
+        catalog: ProfileCatalog,
+        confirmer: Option<std::sync::Arc<dyn ConfirmRepository>>,
+    ) -> Self {
         Self {
-            state: std::sync::Mutex::new((application, None)),
+            state: tokio::sync::Mutex::new(State {
+                application,
+                snapshot: None,
+                confirmed: Vec::new(),
+            }),
+            confirmer,
             catalog,
         }
     }
 
-    pub fn handle(&self, command: Command) -> Result<Update, SubscriptionError> {
-        let mut state = self.state.lock().map_err(|_| SubscriptionError::Conflict)?;
-        let (application, snapshot) = &mut *state;
+    pub async fn handle(&self, command: Command) -> Result<Update, SubscriptionError> {
+        let mut state = self.state.lock().await;
+        let State {
+            application,
+            snapshot,
+            confirmed,
+        } = &mut *state;
         match command.input {
             Input::Connected(session) => {
                 if !application.begin_session(MarketVenue::Bybit, session) {
@@ -60,6 +83,7 @@ impl Handler {
             .collect::<Result<Vec<_>, SubscriptionError>>()?;
         let mut candidates = snapshot
             .iter()
+            .filter(|row| row.spec.venue == MarketVenue::Bybit)
             .filter_map(|row| {
                 application
                     .candidate(&row.id)
@@ -67,6 +91,20 @@ impl Handler {
             })
             .collect::<Vec<_>>();
         candidates.sort();
+        if let Some(repository) = &self.confirmer {
+            for (id, revision) in &candidates {
+                if confirmed.binary_search(&(id.clone(), *revision)).is_ok() {
+                    continue;
+                }
+                let confirmation = application
+                    .confirmation(id)
+                    .ok_or(SubscriptionError::Conflict)?;
+                if !repository.confirm(confirmation).await? {
+                    return Err(SubscriptionError::Conflict);
+                }
+            }
+            confirmed.clone_from(&candidates);
+        }
         Ok(Update {
             requests,
             candidates,

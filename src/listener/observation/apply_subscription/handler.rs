@@ -18,7 +18,7 @@ impl Listener {
         Self { handler }
     }
 
-    pub fn listen(&self, input: Input) -> Result<Update, SubscriptionError> {
-        self.handler.handle(Command { input })
+    pub async fn listen(&self, input: Input) -> Result<Update, SubscriptionError> {
+        self.handler.handle(Command { input }).await
     }
 }
