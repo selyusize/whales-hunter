@@ -26,6 +26,8 @@ pub struct ResearchObservation {
     pub key: InstrumentKey,
     pub window_start_ms: i64,
     pub signals: Vec<Signal>,
+    pub block_notional: Decimal,
+    pub unknown_block_notional: Decimal,
     pub impact: Option<ImpactAssessment>,
     pub context: Context,
 }

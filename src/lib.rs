@@ -83,3 +83,22 @@ pub use observation::service::context::context_at;
 pub use observation::service::impact::{impact_assessment, measure};
 
 pub use observation::entity::research::research::{ResearchObservation, ResearchProfile};
+
+pub use bootstrap::{compare_markets, rank_addresses, reconcile_position};
+pub use observation::command::{
+    compare_markets::command::Command as CompareMarketsRun,
+    rank_addresses::command::Command as RankRun,
+    reconcile_position::command::Command as PositionRun,
+};
+pub use observation::entity::{
+    address_rank::address_rank::{AddressVolume, InstrumentVolume, RankReport, SelectedAddress},
+    cross_market::cross_market::{
+        Comparison, MarketComparisonKind, MarketEvidence, MarketEvidenceQuality, MarketImpulse,
+        MarketQuality, MarketSnapshot,
+    },
+    position::position::{
+        EvidenceSource, PositionChange, PositionChangeKind, PositionFill, PositionQuality,
+        PositionReport, PositionSnapshot,
+    },
+};
+pub use observation::service::position::classify;

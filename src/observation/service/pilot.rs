@@ -90,7 +90,11 @@ pub fn summarize(
                     net > Decimal::ZERO,
                 ),
             ] {
-                if j < *next || value.is_zero() || value < method.threshold {
+                if j < *next
+                    || method.threshold <= Decimal::ZERO
+                    || value.is_zero()
+                    || value < method.threshold
+                {
                     continue;
                 }
                 *next = j + COOLDOWN;

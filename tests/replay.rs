@@ -353,3 +353,104 @@ fn csv_sliding_counts_repeated_windows_but_does_not_invent_arrival_times()
     assert!(c["late_trades"].is_null());
     Ok(())
 }
+
+#[test]
+fn cross_segment_continuity_is_checked_before_decode_and_dedup()
+-> Result<(), Box<dyn std::error::Error>> {
+    use time::OffsetDateTime;
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("first");
+    let last = dir.path().join("last");
+    std::fs::create_dir(&first)?;
+    std::fs::create_dir(&last)?;
+    let first = common::archive_range(
+        &first,
+        Venue::Bybit,
+        "rotation",
+        &[packet(&[trade(1, "100.01")])],
+        OffsetDateTime::UNIX_EPOCH,
+        1,
+    )?;
+    for (next_sequence, expected_gap) in [(2, false), (3, true), (1, true)] {
+        let last = common::archive_range(
+            &last,
+            Venue::Bybit,
+            "shutdown",
+            &[packet(&[trade(2, "100.01")])],
+            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+            next_sequence,
+        )?;
+        let report = replay(ReplayInput {
+            segments: vec![first.clone(), last.clone()],
+        })?;
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ReplayEntry::Gap { .. })),
+            expected_gap
+        );
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_whales"))
+            .env_clear()
+            .arg("replay")
+            .arg(&first)
+            .arg(&last)
+            .output()?;
+        assert!(output.status.success());
+        let serialized: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            serialized["entries"]
+                .as_array()
+                .ok_or("entries")?
+                .iter()
+                .any(|entry| entry["kind"] == "gap"),
+            expected_gap
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ack_only_segment_and_interleaved_venue_do_not_break_sequence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use time::OffsetDateTime;
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("first");
+    let middle = dir.path().join("middle");
+    let last = dir.path().join("last");
+    std::fs::create_dir(&first)?;
+    std::fs::create_dir(&middle)?;
+    std::fs::create_dir(&last)?;
+    let first = common::archive_range(
+        &first,
+        Venue::Bybit,
+        "rotation",
+        &[json!({"op":"subscribe","req_id":"1","success":true})],
+        OffsetDateTime::UNIX_EPOCH,
+        1,
+    )?;
+    let other = common::archive_range(
+        &middle,
+        Venue::Binance,
+        "shutdown",
+        &[json!({"id":1,"result":null})],
+        OffsetDateTime::UNIX_EPOCH,
+        1,
+    )?;
+    let last = common::archive_range(
+        &last,
+        Venue::Bybit,
+        "shutdown",
+        &[packet(&[trade(2, "100.01")])],
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+        2,
+    )?;
+    let report = replay(ReplayInput {
+        segments: vec![first, other, last],
+    })?;
+    assert!(matches!(
+        report.entries.as_slice(),
+        [ReplayEntry::Event { .. }]
+    ));
+    Ok(())
+}

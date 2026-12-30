@@ -1,5 +1,5 @@
 use super::{manifest::Manifest, writer::RawFrame};
-use crate::Error;
+use crate::{Error, observation::entity::market_event::market_event::MarketVenue};
 
 use std::{
     io::{BufRead, BufReader},
@@ -46,6 +46,7 @@ pub(super) fn decode_segment(manifest: Manifest, data: &[u8]) -> Result<Verified
     manifest.verify(data).map_err(|_| Error::Integrity)?;
     let stream = zstd::Decoder::new(data)?;
     let mut frames = Vec::new();
+    let mut venue = None;
     let mut bytes = 0;
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
@@ -55,11 +56,14 @@ pub(super) fn decode_segment(manifest: Manifest, data: &[u8]) -> Result<Verified
         }
         bytes += line.len() as u64;
         let frame: RawFrame = serde_json::from_slice(&line)?;
-        if frame.session_id != manifest.session_id
+        let current_venue: MarketVenue = frame.venue.into();
+        if venue.is_some_and(|previous| previous != current_venue)
+            || frame.session_id != manifest.session_id
             || Some(frame.sequence) != manifest.first.checked_add(frames.len() as u64)
         {
             return Err(Error::Integrity);
         }
+        venue = Some(current_venue);
         frames.push(frame);
         line.clear();
     }

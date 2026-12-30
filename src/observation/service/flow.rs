@@ -8,12 +8,14 @@ use rust_decimal::Decimal;
 
 pub fn detect(window: &Window, profile: &Profile) -> Vec<Signal> {
     if !window.complete()
+        || !window.pressure_known()
         || profile.key != *window.key()
         || profile.duration_ms != window.duration_ms()
         || profile.step_ms != window.step_ms()
         || profile.available_at_ms < profile.trained_until_ms
         || profile.available_at_ms > window.start_ms()
         || profile.trained_until_ms > window.start_ms()
+        || window.start_ms() >= profile.trained_until_ms.saturating_add(86_400_000)
     {
         return Vec::new();
     }

@@ -24,6 +24,17 @@ pub fn archive_at(
     payloads: &[Value],
     start: OffsetDateTime,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    archive_range(dir, venue, end, payloads, start, 1)
+}
+
+pub fn archive_range(
+    dir: &Path,
+    venue: Venue,
+    end: &str,
+    payloads: &[Value],
+    start: OffsetDateTime,
+    first: u64,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = dir.join(format!("{venue}.zst"));
     let session_id = Uuid::nil();
     let mut raw = Vec::new();
@@ -33,7 +44,7 @@ pub fn archive_at(
             &RawFrame {
                 venue,
                 session_id,
-                sequence: index as u64 + 1,
+                sequence: index as u64 + first,
                 received_at: start + time::Duration::seconds(index as i64),
                 adapter_version: "test".into(),
                 payload: payload.to_string(),
@@ -47,8 +58,8 @@ pub fn archive_at(
         path.with_extension("json"),
         serde_json::to_vec(&json!({
             "session_id": session_id,
-            "first": 1,
-            "last": payloads.len(),
+            "first": first,
+            "last": first + payloads.len() as u64 - 1,
             "bytes": raw.len(),
             "sha256": hex::encode(Sha256::digest(&compressed)),
             "end":end,

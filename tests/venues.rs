@@ -387,7 +387,14 @@ fn binance_disconnect_does_not_split_coinbase_group() -> Result {
                 "disconnect",
                 &[fixture(Venue::Binance)],
             )?,
-            archive(b.path(), Venue::Coinbase, "shutdown", &[second])?,
+            common::archive_range(
+                b.path(),
+                Venue::Coinbase,
+                "shutdown",
+                &[second],
+                time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+                2,
+            )?,
         ],
     })?;
     let json = serde_json::to_value(report)?;

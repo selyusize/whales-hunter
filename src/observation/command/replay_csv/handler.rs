@@ -111,6 +111,7 @@ impl<'a> Handler<'a> {
         }
         Ok(Report {
             missing: ["received_at", "BT", "orderbook"],
+            coverage_proven: false,
             parameters: Parameters {
                 large_usdt: pilot::LARGE,
                 dominance_percent: 80,

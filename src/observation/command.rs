@@ -1,6 +1,9 @@
 pub mod compare_flow;
+pub mod compare_markets;
 pub mod detect_flow;
 pub mod ingest;
+pub mod rank_addresses;
+pub mod reconcile_position;
 pub mod reconcile_trades;
 pub mod replay;
 pub mod replay_csv;

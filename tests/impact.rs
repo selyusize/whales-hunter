@@ -40,7 +40,7 @@ fn trade(id: usize, side: Side, price: i64, at: i64) -> Trade {
         price: d(price),
         qty: d(1000),
         executed_at_ms: at,
-        block_trade: None,
+        block_trade: Some(false),
     }
 }
 
@@ -86,7 +86,14 @@ fn replenishment_and_wall_removal_are_distinct() -> Result<(), Box<dyn std::erro
         let at = 900 + i as i64 * 200;
         books.record(at, at, book(100, 10, 102, aq, 10))?;
     }
-    let result = measure(&window(vec![trade(1, Side::Buy, 102, 1100)])?, &books).ok_or("impact")?;
+    let result = measure(
+        &window(vec![
+            trade(1, Side::Buy, 102, 1100),
+            trade(2, Side::Buy, 102, 1500),
+        ])?,
+        &books,
+    )
+    .ok_or("impact")?;
     assert!(result.possible_absorption);
     assert_eq!(result.replenishments, 2);
     let no_trade = measure(&window(vec![])?, &books).ok_or("impact")?;
@@ -476,5 +483,37 @@ fn yesterday_profile_cannot_be_reused_after_next_utc_day() -> Result<(), Box<dyn
     })?;
     assert!(result.flow_usable);
     assert!(result.research_observations.is_empty());
+    Ok(())
+}
+#[test]
+fn late_execution_does_not_explain_prior_two_removals() -> Result<(), Box<dyn std::error::Error>> {
+    let mut books = BookHistory::new(key(), Some(d(1)));
+    for (i, aq) in [9, 2, 9, 2, 9].into_iter().enumerate() {
+        let at = 900 + i as i64 * 200;
+        books.record(at, at, book(100, 10, 102, aq, 10))?;
+    }
+    let result = measure(&window(vec![trade(1, Side::Buy, 102, 1800)])?, &books).ok_or("impact")?;
+    assert!(!result.possible_absorption);
+    assert!(result.unmatched_decreases >= 2);
+    Ok(())
+}
+#[test]
+fn duplicate_book_update_is_ignored_by_ingest() -> Result<(), Box<dyn std::error::Error>> {
+    use whales::MarketData;
+    let listener = research_listener();
+    let base = std::time::Instant::now();
+    let session = uuid::Uuid::new_v4();
+    listener.listen(market_event(
+        session,
+        1,
+        500,
+        MarketData::Trade(trade(1, Side::Buy, 100, 500)),
+        base,
+    ))?;
+    let first = book_event(book(100, 10, 102, 9, 10), 2, 900);
+    listener.listen(market_event(session, 2, 900, first.clone(), base))?;
+    let duplicate = listener.listen(market_event(session, 3, 950, first, base))?;
+    assert!(duplicate.ignored);
+    assert!(duplicate.book_usable);
     Ok(())
 }

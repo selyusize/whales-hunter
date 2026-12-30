@@ -58,6 +58,35 @@ async fn main() -> Result<(), whales::Error> {
         println!();
         return Ok(());
     }
+    if let Some(command @ ("reconcile-position" | "compare-markets" | "rank-addresses")) =
+        operation.as_deref()
+    {
+        let mut args = std::env::args_os().skip(2);
+        let path = args
+            .next()
+            .ok_or_else(|| whales::Error::Config(format!("{command} INPUT_JSON")))?;
+        if args.next().is_some() {
+            return Err(whales::Error::Config(format!("{command} INPUT_JSON")));
+        }
+        let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+        match command {
+            "reconcile-position" => serde_json::to_writer(
+                std::io::stdout().lock(),
+                &whales::reconcile_position(serde_json::from_reader(reader)?)?,
+            )?,
+            "compare-markets" => serde_json::to_writer(
+                std::io::stdout().lock(),
+                &whales::compare_markets(serde_json::from_reader(reader)?)?,
+            )?,
+            "rank-addresses" => serde_json::to_writer(
+                std::io::stdout().lock(),
+                &whales::rank_addresses(serde_json::from_reader(reader)?)?,
+            )?,
+            _ => return Err(whales::Error::Config("Неизвестная команда".into())),
+        }
+        println!();
+        return Ok(());
+    }
     if operation.as_deref() == Some("compare-flow") {
         let mut args = std::env::args_os().skip(2);
         let path = args

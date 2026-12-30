@@ -5,7 +5,10 @@ use super::{
 };
 use crate::{
     Error, HistoryStorage, StorageError, Venue,
-    observation::port::replay_source::{ReplaySource, SourceEntry},
+    observation::{
+        entity::archive_segment::archive_segment::ArchiveSegment,
+        port::replay_source::{ReplaySource, SourceEntry},
+    },
 };
 use std::path::Path;
 
@@ -31,6 +34,15 @@ impl ReplaySource for ArchiveReplay {
         };
         let mut entries = Vec::new();
         let venue = segment.frames.last().map(|frame| frame.venue.into());
+        if let (Some(first), Some(last)) = (segment.frames.first(), segment.frames.last()) {
+            entries.push(SourceEntry::Boundary(ArchiveSegment {
+                venue: first.venue.into(),
+                session_id: first.session_id,
+                first: first.sequence,
+                last: last.sequence,
+                end: segment.end.clone(),
+            }));
+        }
         for frame in segment.frames {
             if matches!(frame.venue, Venue::Bybit)
                 && frame.payload.contains("whales-recover-")

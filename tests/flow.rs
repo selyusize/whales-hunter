@@ -20,7 +20,7 @@ fn trade(id: usize, side: Side, amount: u32, at: i64) -> Trade {
         price: Decimal::from(amount),
         qty: Decimal::ONE,
         executed_at_ms: at,
-        block_trade: None,
+        block_trade: Some(false),
     }
 }
 
@@ -295,5 +295,50 @@ fn timed_comparison_counts_late_rows_and_merges_overlaps() -> Result<(), whales:
     assert!(report.sliding.repeated_signals > 0);
     assert_eq!(report.fixed.episodes[0].first.available_at_ms, 3800);
     assert_eq!(report.sliding.episodes[0].first.available_at_ms, 3350);
+    Ok(())
+}
+#[test]
+fn offline_profile_expires_same_as_ingest() -> Result<(), whales::Error> {
+    let mut input = run(vec![
+        event(trade(1, Side::Buy, 150_000, 86_401_100), 86_401_200),
+        tick(86_402_750),
+    ]);
+    input.start_ms = 86_401_000;
+    input.profile.trained_until_ms = 0;
+    input.profile.available_at_ms = 0;
+    assert!(detect_flow(input)?.signals.is_empty());
+    Ok(())
+}
+#[test]
+fn block_trade_does_not_count_as_pressure() -> Result<(), whales::Error> {
+    let mut block = trade(1, Side::Buy, 200_000, 1500);
+    block.block_trade = Some(true);
+    let mut regular = trade(2, Side::Sell, 120_000, 1600);
+    regular.block_trade = Some(false);
+    let result = detect_flow(run(vec![event(block.clone(), 1800), tick(2750)]))?;
+    assert_eq!(result.net, Decimal::ZERO);
+    assert!(result.signals.is_empty());
+    let result = detect_flow(run(vec![
+        event(block, 1800),
+        event(regular, 1900),
+        tick(2750),
+    ]))?;
+    assert_eq!(result.net, Decimal::from(-120_000));
+    assert!(
+        result
+            .signals
+            .iter()
+            .all(|signal| signal.side == Side::Sell)
+    );
+    Ok(())
+}
+#[test]
+fn unknown_bybit_block_flag_is_separate_and_not_pressure() -> Result<(), whales::Error> {
+    let mut unknown = trade(1, Side::Buy, 200_000, 1500);
+    unknown.block_trade = None;
+    let result = detect_flow(run(vec![event(unknown, 1800), tick(2750)]))?;
+    assert_eq!(result.unknown_block_notional, Decimal::from(200_000));
+    assert!(!result.pressure_known);
+    assert!(result.signals.is_empty());
     Ok(())
 }

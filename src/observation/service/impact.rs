@@ -29,6 +29,9 @@ fn assess(window: &Window, books: &BookHistory) -> Result<Impact, ImpactMissing>
     if !window.complete() {
         return Err(ImpactMissing::WindowIncomplete);
     }
+    if !window.pressure_known() {
+        return Err(ImpactMissing::UnknownBlockFlag);
+    }
     if window.key() != &books.key {
         return Err(ImpactMissing::InstrumentMismatch);
     }
@@ -176,10 +179,8 @@ fn calculate(window: &Window, tick: Option<Decimal>, samples: &[&BookSample]) ->
         .filter(|trade| trade.side == side)
         .map(|trade| trade.price)
         .collect();
-    let executed: HashSet<_> = window
-        .trades()
-        .map(|trade| (trade.side == Side::Buy, trade.price))
-        .collect();
+    let mut trades = window.trades().collect::<Vec<_>>();
+    trades.sort_by_key(|trade| trade.executed_at_ms);
     let mut ofi = Decimal::ZERO;
     let mut depth_sum = Decimal::ZERO;
     let mut restorations = BTreeMap::<Decimal, usize>::new();
@@ -191,6 +192,13 @@ fn calculate(window: &Window, tick: Option<Decimal>, samples: &[&BookSample]) ->
         depth_sum = depth_sum.checked_add(bq.checked_add(aq)?)?;
     }
     for pair in samples.windows(2) {
+        let start = trades.partition_point(|trade| trade.executed_at_ms <= pair[0].exchange_ms);
+        let end = trades.partition_point(|trade| trade.executed_at_ms <= pair[1].exchange_ms);
+        let executed = trades[start..end]
+            .iter()
+            .map(|trade| (trade.side == Side::Buy, trade.price))
+            .collect::<HashSet<_>>();
+
         let previous = &pair[0].state;
         let current = &pair[1].state;
         let (b, qb, a, qa) = top(current)?;
@@ -226,7 +234,7 @@ fn calculate(window: &Window, tick: Option<Decimal>, samples: &[&BookSample]) ->
                         depleted.insert(price);
                     }
                 }
-                if after > before && aggressor == side && traded && depleted.remove(&price) {
+                if after > before && aggressor == side && depleted.remove(&price) {
                     *restorations.entry(price).or_default() += 1;
                 }
             }

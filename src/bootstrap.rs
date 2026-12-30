@@ -296,3 +296,13 @@ pub fn detect_flow(input: crate::FlowRun) -> Result<crate::FlowReport, Error> {
 pub fn compare_flow(input: crate::CompareFlowRun) -> Result<crate::CompareFlowReport, Error> {
     crate::observation::command::compare_flow::handler::Handler.handle(input)
 }
+
+pub fn reconcile_position(input: crate::PositionRun) -> Result<crate::PositionReport, Error> {
+    crate::observation::command::reconcile_position::handler::Handler.handle(input)
+}
+pub fn compare_markets(input: crate::CompareMarketsRun) -> Result<crate::Comparison, Error> {
+    crate::observation::command::compare_markets::handler::Handler.handle(input)
+}
+pub fn rank_addresses(input: crate::RankRun) -> Result<crate::RankReport, Error> {
+    crate::observation::command::rank_addresses::handler::Handler.handle(input)
+}

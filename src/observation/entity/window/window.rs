@@ -21,17 +21,7 @@ pub(crate) struct FlowTotals {
 
 impl FlowTotals {
     pub fn record(&mut self, trade: &Trade) -> Result<Decimal, Error> {
-        if trade.price <= Decimal::ZERO || trade.qty <= Decimal::ZERO || trade.side == Side::Unknown
-        {
-            return Err(Error::Archive("Некорректное исполнение".into()));
-        }
-        let amount = trade
-            .price
-            .checked_mul(trade.qty)
-            .filter(|value| value.scale() == trade.price.scale() + trade.qty.scale())
-            .ok_or_else(|| {
-                Error::Archive("Номинал не помещается в Decimal без округления".into())
-            })?;
+        let amount = trade_amount(trade)?;
         let (current, other) = match trade.side {
             Side::Buy => (self.buy, self.sell),
             Side::Sell => (self.sell, self.buy),
@@ -67,6 +57,17 @@ impl FlowTotals {
     }
 }
 
+fn trade_amount(trade: &Trade) -> Result<Decimal, Error> {
+    if trade.price <= Decimal::ZERO || trade.qty <= Decimal::ZERO || trade.side == Side::Unknown {
+        return Err(Error::Archive("Некорректное исполнение".into()));
+    }
+    trade
+        .price
+        .checked_mul(trade.qty)
+        .filter(|value| value.scale() == trade.price.scale() + trade.qty.scale())
+        .ok_or_else(|| Error::Archive("Номинал не помещается в Decimal без округления".into()))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Correction {
     pub trade: Trade,
@@ -82,6 +83,8 @@ pub struct Window {
     step_ms: i64,
     valid: bool,
     totals: FlowTotals,
+    block_notional: Decimal,
+    unknown_block_notional: Decimal,
     seen: HashMap<(String, Option<i64>), Trade>,
     corrections: Vec<Correction>,
 }
@@ -113,6 +116,8 @@ impl Window {
             step_ms,
             valid: true,
             totals: FlowTotals::default(),
+            block_notional: Decimal::ZERO,
+            unknown_block_notional: Decimal::ZERO,
             seen: HashMap::new(),
             corrections: Vec::new(),
         })
@@ -149,7 +154,25 @@ impl Window {
                 "Недопустимый ID или превышен лимит окна".into(),
             ));
         }
-        if let Err(error) = self.totals.record(&trade) {
+        let recorded = if trade.block_trade == Some(true)
+            || (self.key.venue == MarketVenue::Bybit && trade.block_trade.is_none())
+        {
+            let total = if trade.block_trade == Some(true) {
+                &mut self.block_notional
+            } else {
+                &mut self.unknown_block_notional
+            };
+            trade_amount(&trade).and_then(|amount| {
+                *total = total
+                    .checked_add(amount)
+                    .filter(|n| n.scale() == total.scale().max(amount.scale()))
+                    .ok_or(Error::Integrity)?;
+                Ok(())
+            })
+        } else {
+            self.totals.record(&trade).map(|_| ())
+        };
+        if let Err(error) = recorded {
             self.valid = false;
             return Err(error);
         }
@@ -204,7 +227,19 @@ impl Window {
         &self.totals
     }
     pub fn trades(&self) -> impl Iterator<Item = &Trade> {
-        self.seen.values()
+        self.seen.values().filter(|trade| {
+            trade.block_trade != Some(true)
+                && (self.key.venue != MarketVenue::Bybit || trade.block_trade == Some(false))
+        })
+    }
+    pub fn block_notional(&self) -> Decimal {
+        self.block_notional
+    }
+    pub fn unknown_block_notional(&self) -> Decimal {
+        self.unknown_block_notional
+    }
+    pub fn pressure_known(&self) -> bool {
+        self.unknown_block_notional.is_zero()
     }
     pub fn corrections(self) -> Vec<Correction> {
         self.corrections

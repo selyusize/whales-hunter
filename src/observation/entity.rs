@@ -1,10 +1,14 @@
+pub mod address_rank;
+pub mod archive_segment;
 pub mod book;
 pub mod book_history;
 pub mod context_history;
+pub mod cross_market;
 pub mod impact;
 pub mod instrument;
 pub mod instrument_key;
 pub mod market_event;
+pub mod position;
 pub mod profile;
 pub mod recent_trade;
 pub mod research;

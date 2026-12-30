@@ -223,3 +223,47 @@ fn rest_error_does_not_become_empty_success() -> Result<(), Box<dyn std::error::
     assert!(reconcile_trades(request).is_err());
     Ok(())
 }
+
+#[test]
+fn missing_segment_is_explicit_ws_gap_between_matched_boundaries()
+-> Result<(), Box<dyn std::error::Error>> {
+    use time::OffsetDateTime;
+    let dir = tempfile::tempdir()?;
+    let mut request = input(
+        dir.path(),
+        vec![rest("a", 1000, 7, "100.01"), rest("c", 1002, 8, "100.03")],
+    )?;
+    let before = dir.path().join("before");
+    let after = dir.path().join("after");
+    let first = common::archive_range(
+        &before,
+        Venue::Bybit,
+        "rotation",
+        &[ws("a", 1000, 7, "100.01")],
+        OffsetDateTime::UNIX_EPOCH,
+        1,
+    )?;
+    for (next_sequence, expected_gap) in [(2, false), (3, true)] {
+        let last = common::archive_range(
+            &after,
+            Venue::Bybit,
+            "shutdown",
+            &[ws("c", 1002, 8, "100.03")],
+            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+            next_sequence,
+        )?;
+        request.segments = vec![first.clone(), last];
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_whales"))
+            .env_clear()
+            .args(["reconcile-trades", "BTCUSDT", "a", "c"])
+            .arg(&request.recent_json)
+            .args(&request.segments)
+            .output()?;
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["status"], "anchors_matched");
+        assert_eq!(report["ws_gap_observed"], expected_gap);
+        assert_eq!(report["completeness_proven"], false);
+    }
+    Ok(())
+}

@@ -2,7 +2,10 @@ use super::command::{Command, ReconcileReport};
 use crate::{
     Error,
     observation::{
-        entity::market_event::market_event::{MarketData, MarketKind, MarketVenue},
+        entity::{
+            archive_segment::archive_segment::Continuity,
+            market_event::market_event::{MarketData, MarketKind, MarketVenue},
+        },
         port::{
             recent_trades::RecentTradeSource,
             replay_source::{ReplaySource, SourceEntry},
@@ -37,9 +40,21 @@ impl<'a> Handler<'a> {
         let mut before_session = None;
         let mut after_seen = false;
         let mut gap = false;
+        let mut continuity = Continuity::default();
         for path in command.segments {
             for entry in self.archive.read(&path) {
                 match entry {
+                    SourceEntry::Boundary(boundary) => {
+                        let venue = boundary.venue;
+                        let broken = continuity.observe(boundary).is_some();
+                        if broken
+                            && venue == MarketVenue::Bybit
+                            && before_session.is_some()
+                            && !after_seen
+                        {
+                            gap = true;
+                        }
+                    }
                     SourceEntry::Event(event)
                         if event.venue == MarketVenue::Bybit
                             && event.market == MarketKind::LinearPerpetual

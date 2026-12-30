@@ -51,6 +51,7 @@ pub struct Parameters {
 #[derive(Serialize)]
 pub struct Report {
     pub missing: [&'static str; 3],
+    pub coverage_proven: bool,
     pub parameters: Parameters,
     pub days: Vec<Day>,
     pub pilots: Vec<Pilot>,

@@ -2,7 +2,10 @@ use super::command::{Command, ReplayEntry, ReplayReport};
 use crate::{
     Error,
     observation::{
-        entity::market_event::market_event::{MarketData, MarketVenue},
+        entity::{
+            archive_segment::archive_segment::Continuity,
+            market_event::market_event::{MarketData, MarketVenue},
+        },
         port::replay_source::{ReplaySource, SourceEntry},
         service::{coverage, grouping},
     },
@@ -25,9 +28,20 @@ impl<'a> Handler<'a> {
         let mut report = ReplayReport::default();
         let mut seen = HashMap::new();
         let mut conflicts = HashSet::new();
+        let mut continuity = Continuity::default();
         for segment in command.segments {
             for entry in self.source.read(&segment) {
                 match entry {
+                    SourceEntry::Boundary(boundary) => {
+                        let venue = boundary.venue;
+                        if let Some(reason) = continuity.observe(boundary) {
+                            report.entries.push(ReplayEntry::Gap {
+                                venue: Some(venue),
+                                segment: segment.clone(),
+                                reason,
+                            });
+                        }
+                    }
                     SourceEntry::Event(event) => {
                         if let MarketData::Trade(trade) = &event.data {
                             let key = (

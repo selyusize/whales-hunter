@@ -187,7 +187,16 @@ impl Handler {
                                 state.gap(SourceChannel::Book);
                                 reason = Some("Регресс seq стакана".into());
                             } else {
+                                let repeated = !restart
+                                    && update.update_id.is_some()
+                                    && state
+                                        .book
+                                        .state()
+                                        .is_some_and(|book| book.update_id == update.update_id);
                                 match state.book.apply(update) {
+                                    Ok(_) if repeated => {
+                                        ignored = true;
+                                    }
                                     Ok(_) => {
                                         state.last_book_sequence = exchange_sequence;
                                         state.book_quality = Quality::Ready;
@@ -398,7 +407,10 @@ impl Handler {
             }
             for window in research.advance(now, flow_usable) {
                 let signals = flow::detect(&window, &research.config.flow);
-                if signals.is_empty() {
+                if signals.is_empty()
+                    && window.block_notional().is_zero()
+                    && window.unknown_block_notional().is_zero()
+                {
                     continue;
                 }
                 let assessment = signals
@@ -409,6 +421,8 @@ impl Handler {
                     key: key.clone(),
                     window_start_ms: window.start_ms(),
                     signals,
+                    block_notional: window.block_notional(),
+                    unknown_block_notional: window.unknown_block_notional(),
                     impact: assessment,
                     context: context::context_at(now, &research.context),
                 });
