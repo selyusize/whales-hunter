@@ -3,6 +3,7 @@ use crate::observation::{
         delivery_signal::{Event, Mode, Signal, SignalSnapshot},
         repository::{PreparedEvent, Repository},
     },
+    entity::subscription::subscription::Spec,
     error::RepositoryError,
 };
 use async_trait::async_trait;
@@ -52,6 +53,9 @@ impl Repository for PostgresRepository {
             "received_at": snapshot_json["received_at"],
             "payload": snapshot_json["payload"]
         });
+        if let Some(explanation) = snapshot_json.get("explanation") {
+            observation["explanation"] = explanation.clone();
+        }
         let data = observation
             .pointer_mut("/payload/data")
             .and_then(Value::as_object_mut)
@@ -65,6 +69,22 @@ impl Repository for PostgresRepository {
         bounded(async {
             let mut client = self.pool.get().await.map_err(|e| RepositoryError::Unavailable(e.to_string()))?;
             let tx = client.transaction().await.map_err(db_error)?;
+            if signal.explanation().is_some() {
+                let (subscription_id, revision) = signal.subscription_revision();
+                let revision = i64::try_from(revision).map_err(|_| RepositoryError::Rejected("subscription revision"))?;
+                let row = tx.query_opt(
+                    "SELECT spec FROM whales.subscription_revisions WHERE id=$1 AND revision=$2",
+                    &[&subscription_id, &revision],
+                ).await.map_err(db_error)?.ok_or(RepositoryError::Rejected("historical declaration missing"))?;
+                let json: Value = row.try_get(0).map_err(db_error)?;
+                let spec: Spec = serde_json::from_value(json).map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
+                if spec.clone().normalized().map_err(|e| RepositoryError::Corrupt(e.to_string()))? != spec {
+                    return Err(RepositoryError::Corrupt("historical declaration not normalized".into()));
+                }
+                if !spec.matches_signal(signal) {
+                    return Err(RepositoryError::Rejected("historical declaration mismatch"));
+                }
+            }
             tx.execute(
                 "INSERT INTO whales.observations (id, occurred_at, received_at, body) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO NOTHING",
                 &[&signal.observation_id(), &snapshot.occurred_at, &snapshot.received_at, &observation],

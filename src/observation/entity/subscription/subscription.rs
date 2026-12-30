@@ -1,6 +1,6 @@
 use crate::observation::{
     entity::{
-        delivery_signal::delivery_signal::Market,
+        delivery_signal::delivery_signal::{Market, Payload, Signal},
         instrument_key::instrument_key::InstrumentKey,
         market_event::market_event::{MarketKind, MarketVenue},
     },
@@ -123,6 +123,23 @@ impl Spec {
             return Err(SubscriptionError::Invalid("event/venue"));
         }
         Ok(self)
+    }
+
+    pub(crate) fn matches_signal(&self, signal: &Signal) -> bool {
+        let (venue, market, symbol, profile) = signal.target();
+        let event = match signal.payload() {
+            Payload::FlowBurst(_) => EventType::FlowBurst,
+            Payload::LargeTrade(_) => EventType::LargeTrade,
+            Payload::StreamStatus(_) => EventType::StreamStatus,
+            Payload::CrossMarket(_) => EventType::CrossMarket,
+            Payload::PositionChange(_) => EventType::PositionChange,
+        };
+        self.enabled
+            && self.venue == venue
+            && self.market == market
+            && self.profile == profile
+            && self.symbols.iter().any(|item| item == symbol)
+            && self.events.contains(&event)
     }
 
     pub fn instrument_keys(&self) -> impl Iterator<Item = InstrumentKey> + '_ {

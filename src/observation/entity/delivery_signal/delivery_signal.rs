@@ -3,6 +3,7 @@ use crate::observation::error::DeliveryError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use time::{OffsetDateTime, UtcOffset};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -415,6 +416,27 @@ pub enum Audience {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct HistoricalSource {
+    pub venue: MarketVenue,
+    pub market: Market,
+    pub symbol: String,
+    pub channel: Channel,
+    pub quality: DataQuality,
+    #[serde(with = "utc_time::option")]
+    pub last_successful_frame: Option<OffsetDateTime>,
+    #[serde(deserialize_with = "required_option")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Explanation {
+    pub calculation_parameters: BTreeMap<String, String>,
+    pub source_states: Vec<HistoricalSource>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SignalSnapshot {
     pub audience: Audience,
     pub trace_id: String,
@@ -423,20 +445,26 @@ pub(crate) struct SignalSnapshot {
     #[serde(with = "utc_time")]
     pub received_at: OffsetDateTime,
     pub payload: Payload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<Explanation>,
 }
 
 impl TryFrom<SignalSnapshot> for Signal {
     type Error = DeliveryError;
 
     fn try_from(value: SignalSnapshot) -> Result<Self, Self::Error> {
-        Self::new(
+        let signal = Self::new(
             Mode::Live,
             value.audience,
             value.trace_id,
             value.occurred_at,
             value.received_at,
             value.payload,
-        )
+        )?;
+        match value.explanation {
+            Some(explanation) => signal.with_explanation(explanation),
+            None => Ok(signal),
+        }
     }
 }
 
@@ -450,6 +478,7 @@ pub struct Signal {
     occurred_at: OffsetDateTime,
     received_at: OffsetDateTime,
     payload: Payload,
+    explanation: Option<Explanation>,
 }
 
 fn token(value: &str) -> bool {
@@ -613,7 +642,82 @@ impl Signal {
             occurred_at,
             received_at,
             payload,
+            explanation: None,
         })
+    }
+
+    pub fn with_explanation(mut self, explanation: Explanation) -> Result<Self, DeliveryError> {
+        let common = self.payload.common();
+        if self.explanation.is_some()
+            || explanation.calculation_parameters.is_empty()
+            || explanation.calculation_parameters.len() > 128
+            || explanation
+                .calculation_parameters
+                .iter()
+                .any(|(key, value)| !identifier(key) || !identifier(value))
+            || explanation.source_states.is_empty()
+            || explanation.source_states.len() > 128
+            || !explanation.source_states.iter().any(|source| {
+                source.venue == common.venue
+                    && source.market == common.market
+                    && source.symbol == common.symbol
+            })
+        {
+            return Err(DeliveryError::Invalid("explanation"));
+        }
+        for (index, source) in explanation.source_states.iter().enumerate() {
+            if !token(&source.symbol)
+                || source
+                    .reason
+                    .as_ref()
+                    .is_some_and(|reason| !identifier(reason))
+                || source
+                    .last_successful_frame
+                    .is_some_and(|at| !utc(at) || at > self.received_at)
+                || (source.quality == DataQuality::Complete
+                    && source.last_successful_frame.is_none())
+                || explanation.source_states[..index].iter().any(|previous| {
+                    previous.venue == source.venue
+                        && previous.market == source.market
+                        && previous.symbol == source.symbol
+                        && previous.channel == source.channel
+                })
+            {
+                return Err(DeliveryError::Invalid("source_states"));
+            }
+        }
+        self.explanation = Some(explanation);
+        Ok(self)
+    }
+
+    pub fn explanation(&self) -> Option<&Explanation> {
+        self.explanation.as_ref()
+    }
+
+    pub fn evidence_refs(&self) -> Vec<&str> {
+        match &self.payload {
+            Payload::FlowBurst(data) => vec![&data.evidence_ref],
+            Payload::LargeTrade(data) => vec![&data.evidence_ref],
+            Payload::StreamStatus(_) => Vec::new(),
+            Payload::CrossMarket(data) => vec![&data.evidence_ref],
+            Payload::PositionChange(data) => {
+                data.evidence_refs.iter().map(String::as_str).collect()
+            }
+        }
+    }
+
+    pub(crate) fn subscription_revision(&self) -> (&str, u64) {
+        let common = self.payload.common();
+        (common.subscription_id, common.applied_revision)
+    }
+
+    pub(crate) fn target(&self) -> (MarketVenue, Market, &str, &str) {
+        let common = self.payload.common();
+        (common.venue, common.market, common.symbol, common.profile)
+    }
+
+    pub(crate) fn payload(&self) -> &Payload {
+        &self.payload
     }
 
     pub(crate) fn snapshot(&self) -> SignalSnapshot {
@@ -623,6 +727,7 @@ impl Signal {
             occurred_at: self.occurred_at,
             received_at: self.received_at,
             payload: self.payload.clone(),
+            explanation: self.explanation.clone(),
         }
     }
 
