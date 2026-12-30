@@ -128,3 +128,20 @@ pub mod delivery {
     pub use crate::observation::error::{DeliveryError, RepositoryError};
     pub use crate::observation::port::publisher::Publisher;
 }
+
+pub mod subscriptions {
+    pub use crate::infrastructure::persistence::observation::subscription_repository::MemoryRepository;
+    pub use crate::observation::{
+        command::set_subscription::{command::Command, handler::Handler as SetHandler},
+        entity::subscription::{
+            dto::{PutRequest, SubscriptionDto},
+            repository::Repository,
+            subscription::{Declaration, Principal, Spec},
+        },
+        error::SubscriptionError as Error,
+        query::{
+            get_subscription::{fetcher::Fetcher as GetFetcher, query::Query as GetQuery},
+            subscription_demand::fetcher::Fetcher as DemandFetcher,
+        },
+    };
+}

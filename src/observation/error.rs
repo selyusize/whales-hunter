@@ -27,3 +27,17 @@ pub enum DeliveryError {
     #[error("Ошибка брокера: {0}")]
     Broker(String),
 }
+
+#[derive(Debug, thiserror::Error)]
+pub enum SubscriptionError {
+    #[error("Некорректная декларация: {0}")]
+    Invalid(&'static str),
+    #[error("Нет доступа к подписке")]
+    Forbidden,
+    #[error("Подписка или ревизия не найдена")]
+    NotFound,
+    #[error("Конфликт ревизий")]
+    Conflict,
+    #[error("Хранилище подписок недоступно: {0}")]
+    Unavailable(String),
+}

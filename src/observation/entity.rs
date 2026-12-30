@@ -15,5 +15,6 @@ pub mod profile;
 pub mod recent_trade;
 pub mod research;
 pub mod signal;
+pub mod subscription;
 pub mod ticker;
 pub mod window;

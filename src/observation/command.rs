@@ -9,3 +9,4 @@ pub mod reconcile_trades;
 pub mod replay;
 pub mod replay_csv;
 pub mod save_with_outbox;
+pub mod set_subscription;
