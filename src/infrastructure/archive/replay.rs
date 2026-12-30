@@ -71,6 +71,16 @@ impl ReplaySource for ArchiveReplay {
                 venue,
                 reason: format!("Сегмент завершился с разрывом: {}", segment.end),
             });
+        if segment.frames.iter().any(|frame| {
+            frame
+                .adapter_version
+                .ends_with(bybit::control::ARCHIVE_ADAPTER_SUFFIX)
+        }) {
+            return Box::new(boundary.into_iter().chain(std::iter::once(SourceEntry::Gap {
+                venue,
+                reason: "Не восстановлены команды динамической подписки; сырые кадры доступны, но не образуют непрерывный поток".into(),
+            })).chain(gap));
+        }
         Box::new(
             boundary
                 .into_iter()

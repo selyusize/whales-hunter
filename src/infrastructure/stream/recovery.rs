@@ -1,5 +1,8 @@
 use super::feed::{self, Sink};
-use crate::{Error, Venue, infrastructure::coinbase::socket::book_members};
+use crate::{
+    Error, Venue,
+    infrastructure::{bybit::socket::subscription_message, coinbase::socket::book_members},
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -39,7 +42,7 @@ fn request_message(venue: Venue, operation: &str, symbol: &str, id: &str) -> Val
         Venue::Coinbase => {
             json!({"type":operation,"product_ids":[symbol],"channels":["level2_batch"]})
         }
-        _ => json!({"op":operation,"args":[format!("orderbook.50.{symbol}")],"req_id":id}),
+        _ => subscription_message(operation, &["orderbook.50"], &[symbol], id),
     }
 }
 

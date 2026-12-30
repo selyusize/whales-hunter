@@ -134,6 +134,8 @@ pub mod subscriptions {
     pub use crate::infrastructure::persistence::observation::subscription_repository::{
         MemoryRepository, PostgresApplicationRepository, PostgresSubscriptionRepository,
     };
+    pub use crate::infrastructure::stream::dynamic::run_bybit_transport;
+    pub use crate::observation::port::subscription_transport::TransportNotice;
     pub use crate::observation::{
         command::set_subscription::{command::Command, handler::Handler as SetHandler},
         entity::subscription::{

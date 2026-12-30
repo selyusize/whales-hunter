@@ -1,0 +1,29 @@
+use crate::observation::entity::{
+    instrument_key::instrument_key::InstrumentKey, market_event::market_event::MarketEvent,
+    subscription::application::Request,
+};
+use std::time::Instant;
+use uuid::Uuid;
+
+#[derive(Debug)]
+pub enum TransportNotice {
+    Connected {
+        session: Uuid,
+    },
+    Acknowledged {
+        request: Request,
+        accepted: bool,
+    },
+    Data {
+        key: InstrumentKey,
+        session: Uuid,
+        frame_sequence: u64,
+        received_at: time::OffsetDateTime,
+        events: Vec<MarketEvent>,
+        at: Instant,
+    },
+    Closed {
+        session: Uuid,
+        reason: &'static str,
+    },
+}

@@ -6,15 +6,30 @@ pub async fn record(config: RecorderConfig) -> Result<(), Error> {
     super::super::stream::run(config).await
 }
 
-pub(crate) fn protocol() -> Protocol {
-    let channels = vec!["publicTrade", "orderbook.50", "tickers", "allLiquidation"];
+pub(crate) const CHANNELS: [&str; 4] = ["publicTrade", "orderbook.50", "tickers", "allLiquidation"];
+
+pub(crate) fn subscription_message(
+    operation: &str,
+    channels: &[&str],
+    symbols: &[&str],
+    id: &str,
+) -> Value {
     let args: Vec<_> = channels
         .iter()
-        .flat_map(|name| ["BTCUSDT", "ETHUSDT"].map(|symbol| format!("{name}.{symbol}")))
+        .flat_map(|name| symbols.iter().map(move |symbol| format!("{name}.{symbol}")))
         .collect();
+    json!({"op":operation,"args":args,"req_id":id})
+}
+
+pub(crate) fn protocol() -> Protocol {
     Protocol {
-        channels,
-        requests: vec![json!({"op":"subscribe","args":args,"req_id":"1"})],
+        channels: CHANNELS.to_vec(),
+        requests: vec![subscription_message(
+            "subscribe",
+            &CHANNELS,
+            &["BTCUSDT", "ETHUSDT"],
+            "1",
+        )],
         ping: Some(json!({"op":"ping"})),
         parse: |v: &Value| {
             if v["op"] == "subscribe" {

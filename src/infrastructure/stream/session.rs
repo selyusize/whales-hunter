@@ -17,7 +17,23 @@ pub(super) async fn receive(
     tx: mpsc::Sender<Input>,
     mut status: watch::Receiver<Status>,
     mut requests: mpsc::Receiver<serde_json::Value>,
+    mut controls: Option<
+        mpsc::Receiver<crate::observation::entity::subscription::application::Request>,
+    >,
 ) -> (&'static str, u64) {
+    let dynamic = controls.is_some();
+    let adapter_version = if dynamic {
+        format!(
+            "{}{}",
+            env!("CARGO_PKG_VERSION"),
+            crate::infrastructure::bybit::control::ARCHIVE_ADAPTER_SUFFIX
+        )
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
+    };
+    if *config.shutdown.borrow() {
+        return ("shutdown", 0);
+    }
     let mut sequence = 0;
     let result = tokio::select! {
         _=config.shutdown.changed()=>return ("shutdown",0),
@@ -30,13 +46,16 @@ pub(super) async fn receive(
         return ("connect", 0);
     };
     config.connected.store(true, Ordering::Release);
+    if dynamic && tx.try_send(Input::Connected).is_err() {
+        return ("queue", 0);
+    }
     for request in &protocol.requests {
         let send = socket.send(Message::text(request.to_string()));
         if !matches!(timeout(Duration::from_secs(5), send).await, Ok(Ok(()))) {
             return ("subscribe", 0);
         }
     }
-    let mut deadline = Instant::now() + Duration::from_secs(10);
+    let mut deadline = Instant::now() + Duration::from_secs(if dynamic { 40 } else { 10 });
     let mut ping = Instant::now() + Duration::from_secs(20);
     let mut pong_deadline = None;
     let mut pong = 0;
@@ -48,11 +67,12 @@ pub(super) async fn receive(
             _=config.shutdown.changed()=>break "shutdown",
             changed=status.changed()=>{
                 let state=*status.borrow_and_update();
+                if let Some(reason)=state.control_failure {break reason;}
                 if state.queue_overflow {break "instrument_queue";}
                 if state.worker_failed {break "instrument_worker";}
                 if changed.is_err() || state.rejected {break "protocol";}
                 if state.reconnect_trades {break "trades_recovery";}
-                if state.ack==3 && !config.ready.swap(true,Ordering::AcqRel){
+                if !dynamic && state.ack==3 && !config.ready.swap(true,Ordering::AcqRel){
                     tracing::info!(venue=%config.venue,%session_id,state="ready","Подписки подтверждены");
                     deadline=Instant::now()+Duration::from_secs(40);
                 }
@@ -68,8 +88,12 @@ pub(super) async fn receive(
                     ping=Instant::now()+Duration::from_secs(20);
                 }
             }
+            command=async { match controls.as_mut() { Some(rx)=>rx.recv().await, None=>std::future::pending().await } }, if dynamic=>{
+                let Some(command)=command else {break "control_closed";};
+                if tx.try_send(Input::Control(command)).is_err(){break "queue";}
+            }
             Some(request)=requests.recv()=>{
-                if !matches!(timeout(Duration::from_secs(5),socket.send(Message::text(request.to_string()))).await,Ok(Ok(()))){break "recovery_send";}
+                if !matches!(timeout(Duration::from_secs(5),socket.send(Message::text(request.to_string()))).await,Ok(Ok(()))){break if dynamic {"control_send"} else {"recovery_send"};}
             }
             _=tick.tick()=>{ if tx.try_send(Input::Tick(std::time::Instant::now())).is_err(){break "queue";} }
             item=socket.next()=>{
@@ -77,9 +101,9 @@ pub(super) async fn receive(
                 match item {
                     Some(Ok(Message::Text(text)))=>{
                         sequence+=1;
-                        let frame=RawFrame{venue:config.venue,session_id,sequence,received_at,adapter_version:env!("CARGO_PKG_VERSION").into(),payload:text.to_string()};
+                        let frame=RawFrame{venue:config.venue,session_id,sequence,received_at,adapter_version:adapter_version.clone(),payload:text.to_string()};
                         if tx.try_send(Input::Frame(frame,std::time::Instant::now())).is_err(){break "queue";}
-                        if config.ready.load(Ordering::Acquire){deadline=Instant::now()+Duration::from_secs(40);}
+                        if dynamic || config.ready.load(Ordering::Acquire){deadline=Instant::now()+Duration::from_secs(40);}
                     }
                     Some(Ok(Message::Ping(_)))=>{
                         if !matches!(timeout(Duration::from_secs(5),socket.flush()).await,Ok(Ok(()))){break "ping";}

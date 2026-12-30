@@ -3,6 +3,7 @@ use super::{
     binance, bybit, coinbase, hyperliquid,
 };
 use crate::{Error, RecorderConfig, Venue};
+pub(crate) mod dynamic;
 pub(crate) mod feed;
 mod queues;
 mod recovery;
@@ -30,6 +31,8 @@ pub(crate) enum Event<'a> {
 }
 
 enum Input {
+    Connected,
+    Control(crate::observation::entity::subscription::application::Request),
     Frame(RawFrame, Instant),
     Tick(Instant),
 }
@@ -42,6 +45,7 @@ struct Status {
     reconnect_trades: bool,
     queue_overflow: bool,
     worker_failed: bool,
+    control_failure: Option<&'static str>,
 }
 
 pub(crate) async fn run(config: RecorderConfig) -> Result<(), Error> {
@@ -113,6 +117,7 @@ pub(crate) async fn run_with_sink(
                     }
                 }
                 let (frame, at) = match input {
+                    Input::Connected | Input::Control(_) => return Err(Error::Integrity),
                     Input::Frame(frame, at) => (frame, at),
                     Input::Tick(at) => {
                         if !current.queue_overflow
@@ -169,8 +174,16 @@ pub(crate) async fn run_with_sink(
             }
             Ok((writer, report))
         });
-        let (reason, sequence) =
-            session::receive(&mut config, &protocol, session_id, tx, status, requests).await;
+        let (reason, sequence) = session::receive(
+            &mut config,
+            &protocol,
+            session_id,
+            tx,
+            status,
+            requests,
+            None,
+        )
+        .await;
         config.connected.store(false, Ordering::Release);
         config.ready.store(false, Ordering::Release);
         let finished = worker.await;
