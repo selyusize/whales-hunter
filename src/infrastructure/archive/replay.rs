@@ -1,4 +1,7 @@
-use super::{super::bybit::decode, reader::read_verified_segment};
+use super::{
+    super::{binance, bybit, coinbase, hyperliquid},
+    reader::read_verified_segment,
+};
 use crate::{
     Venue,
     observation::port::replay_source::{ReplaySource, SourceEntry},
@@ -15,22 +18,21 @@ impl ReplaySource for ArchiveReplay {
         };
         let mut entries = Vec::new();
         for frame in segment.frames {
-            if !matches!(frame.venue, Venue::Bybit) {
-                entries.push(SourceEntry::Gap(format!(
-                    "Пока нет декодера для {} (кадр {})",
-                    frame.venue, frame.sequence
-                )));
-                continue;
-            }
-            match decode::decode(&frame) {
+            let decode = match frame.venue {
+                Venue::Bybit => bybit::decode::decode,
+                Venue::Binance => binance::decode::decode,
+                Venue::Coinbase => coinbase::decode::decode,
+                Venue::Hyperliquid => hyperliquid::decode::decode,
+            };
+            match decode(&frame) {
                 Ok(events) => entries.extend(
                     events
                         .into_iter()
                         .map(|event| SourceEntry::Event(Box::new(event))),
                 ),
                 Err(error) => entries.push(SourceEntry::Gap(format!(
-                    "Кадр {}: {error}",
-                    frame.sequence
+                    "{}: кадр {}: {error}",
+                    frame.venue, frame.sequence
                 ))),
             }
         }

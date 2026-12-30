@@ -1,45 +1,13 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
-use time::OffsetDateTime;
-use uuid::Uuid;
-use whales::{MarketData, RawFrame, ReplayEntry, ReplayInput, Venue, replay};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use whales::{MarketData, ReplayEntry, ReplayInput, Venue, replay};
+
+mod common;
 
 fn segment(dir: &Path, payloads: &[Value]) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let path = dir.join("segment.zst");
-    let session_id = Uuid::nil();
-    let mut raw = Vec::new();
-    for (index, payload) in payloads.iter().enumerate() {
-        serde_json::to_writer(
-            &mut raw,
-            &RawFrame {
-                venue: Venue::Bybit,
-                session_id,
-                sequence: index as u64 + 1,
-                received_at: OffsetDateTime::UNIX_EPOCH,
-                adapter_version: "test".into(),
-                payload: payload.to_string(),
-            },
-        )?;
-        raw.write_all(b"\n")?;
-    }
-    let compressed = zstd::encode_all(raw.as_slice(), 3)?;
-    std::fs::write(&path, &compressed)?;
-    std::fs::write(
-        path.with_extension("json"),
-        serde_json::to_vec(&json!({
-            "session_id": session_id,
-            "first": 1,
-            "last": payloads.len(),
-            "bytes": raw.len(),
-            "sha256": hex::encode(Sha256::digest(&compressed)),
-            "end": "shutdown",
-        }))?,
-    )?;
-    Ok(path)
+    common::archive(dir, Venue::Bybit, "shutdown", payloads)
 }
 
 fn trade(id: usize, price: &str) -> Value {

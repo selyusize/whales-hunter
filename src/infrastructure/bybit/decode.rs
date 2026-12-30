@@ -1,24 +1,15 @@
 use super::super::archive::writer::RawFrame;
+use super::super::decode::{DecodeError, levels, nonnegative, positive};
 use crate::{
     Venue,
     observation::entity::market_event::market_event::{
-        BookUpdate, Level, Liquidation, MarketData, MarketEvent, MarketKind, MarketVenue, Side,
+        BookUpdate, Execution, Liquidation, MarketData, MarketEvent, MarketKind, MarketVenue, Side,
         TickerUpdate, Trade, UpdateKind,
     },
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-
-#[derive(Debug, thiserror::Error)]
-pub enum DecodeError {
-    #[error("Некорректный JSON: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("Некорректное поле: {0}")]
-    Invalid(&'static str),
-    #[error("Некорректное десятичное значение: {0}")]
-    Decimal(#[from] rust_decimal::Error),
-}
 
 #[derive(Deserialize)]
 struct Packet<T> {
@@ -99,33 +90,6 @@ fn update_kind(value: Option<&str>) -> Result<UpdateKind, DecodeError> {
     }
 }
 
-pub(super) fn positive(value: &str) -> Result<Decimal, DecodeError> {
-    let value = Decimal::from_str_exact(value)?;
-    if value <= Decimal::ZERO {
-        return Err(DecodeError::Invalid("price/qty"));
-    }
-    Ok(value)
-}
-
-fn nonnegative(value: &str) -> Result<Decimal, DecodeError> {
-    let value = Decimal::from_str_exact(value)?;
-    if value < Decimal::ZERO {
-        return Err(DecodeError::Invalid("qty/openInterest"));
-    }
-    Ok(value)
-}
-
-fn levels(rows: Vec<[String; 2]>) -> Result<Vec<Level>, DecodeError> {
-    rows.into_iter()
-        .map(|[price, qty]| {
-            Ok(Level {
-                price: positive(&price)?,
-                qty: nonnegative(&qty)?,
-            })
-        })
-        .collect()
-}
-
 pub fn decode(frame: &RawFrame) -> Result<Vec<MarketEvent>, DecodeError> {
     if !matches!(frame.venue, Venue::Bybit) {
         return Err(DecodeError::Invalid("venue"));
@@ -160,6 +124,7 @@ pub fn decode(frame: &RawFrame) -> Result<Vec<MarketEvent>, DecodeError> {
         adapter_version: frame.adapter_version.clone(),
         received_at: Some(frame.received_at),
         exchange_time_ms: Some(exchange_time_ms),
+        exchange_at: None,
         exchange_sequence,
         data,
     };
@@ -179,6 +144,7 @@ pub fn decode(frame: &RawFrame) -> Result<Vec<MarketEvent>, DecodeError> {
                         packet.ts,
                         row.seq,
                         MarketData::Trade(Trade {
+                            execution: Execution::Individual,
                             id: row.id,
                             side: side(&row.side)?,
                             price: positive(&row.price)?,
@@ -201,7 +167,7 @@ pub fn decode(frame: &RawFrame) -> Result<Vec<MarketEvent>, DecodeError> {
                 Some(packet.data.seq),
                 MarketData::Book(BookUpdate {
                     update_kind: update_kind(packet.update_type.as_deref())?,
-                    update_id: packet.data.u,
+                    update_id: Some(packet.data.u),
                     bids: levels(packet.data.b)?,
                     asks: levels(packet.data.a)?,
                     engine_time_ms: packet.cts,

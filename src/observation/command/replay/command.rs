@@ -1,4 +1,5 @@
 use crate::observation::entity::market_event::market_event::MarketEvent;
+use crate::observation::service::{coverage::Coverage, grouping::Score};
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -17,6 +18,10 @@ pub enum ReplayEntry {
 
 #[derive(Debug, Default, Eq, PartialEq, Serialize)]
 pub struct ReplayReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coinbase_grouping: Option<Score>,
     pub entries: Vec<ReplayEntry>,
     pub duplicate_trades: usize,
     pub conflicting_trades: usize,

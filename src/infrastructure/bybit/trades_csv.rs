@@ -1,7 +1,7 @@
 use crate::{
     Error,
     observation::{
-        entity::market_event::market_event::{Side, Trade},
+        entity::market_event::market_event::{Execution, Side, Trade},
         port::trade_archive::{Archive, TradeArchive},
     },
 };
@@ -117,9 +117,10 @@ impl TradeArchive for BybitCsv {
                 "Sell" => Side::Sell,
                 _ => return Err(invalid("side")),
             };
-            let price = super::decode::positive(row.price).map_err(|_| invalid("price"))?;
-            let qty = super::decode::positive(row.size).map_err(|_| invalid("size"))?;
+            let price = super::super::decode::positive(row.price).map_err(|_| invalid("price"))?;
+            let qty = super::super::decode::positive(row.size).map_err(|_| invalid("size"))?;
             consume(Trade {
+                execution: Execution::Individual,
                 id: row.id.to_owned(),
                 side,
                 price,

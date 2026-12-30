@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarketVenue {
     Bybit,
@@ -25,6 +25,7 @@ pub enum MarketKind {
 pub enum Side {
     Buy,
     Sell,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -35,7 +36,27 @@ pub enum UpdateKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "aggregation", rename_all = "snake_case")]
+pub enum Execution {
+    Individual,
+    Match {
+        maker_order_id: String,
+        taker_order_id: String,
+    },
+    Aggregate {
+        first_trade_id: u64,
+        last_trade_id: u64,
+    },
+    OnChain {
+        hash: String,
+        users: [String; 2],
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Trade {
+    #[serde(flatten)]
+    pub execution: Execution,
     pub id: String,
     pub side: Side,
     pub price: Decimal,
@@ -53,7 +74,7 @@ pub struct Level {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BookUpdate {
     pub update_kind: UpdateKind,
-    pub update_id: u64,
+    pub update_id: Option<u64>,
     pub bids: Vec<Level>,
     pub asks: Vec<Level>,
     pub engine_time_ms: Option<i64>,
@@ -81,6 +102,7 @@ pub struct Liquidation {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MarketData {
     Trade(Trade),
+    Heartbeat { last_trade_id: u64 },
     Book(BookUpdate),
     Ticker(TickerUpdate),
     Liquidation(Liquidation),
@@ -99,6 +121,12 @@ pub struct MarketEvent {
     pub adapter_version: String,
     #[serde(with = "time::serde::rfc3339::option")]
     pub received_at: Option<OffsetDateTime>,
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exchange_at: Option<OffsetDateTime>,
     pub exchange_time_ms: Option<i64>,
     pub exchange_sequence: Option<u64>,
     pub data: MarketData,

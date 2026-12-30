@@ -2,8 +2,9 @@ use super::command::{Command, ReplayEntry, ReplayReport};
 use crate::{
     Error,
     observation::{
-        entity::market_event::market_event::{MarketData, Trade},
+        entity::market_event::market_event::{MarketData, MarketVenue},
         port::replay_source::{ReplaySource, SourceEntry},
+        service::{coverage, grouping},
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -22,7 +23,7 @@ impl<'a> Handler<'a> {
             return Err(Error::Config("Укажите хотя бы один сегмент".into()));
         }
         let mut report = ReplayReport::default();
-        let mut seen = HashMap::<_, Trade>::new();
+        let mut seen = HashMap::new();
         let mut conflicts = HashSet::new();
         for segment in command.segments {
             for entry in self.source.read(&segment) {
@@ -34,9 +35,14 @@ impl<'a> Handler<'a> {
                                 event.market,
                                 event.symbol.clone(),
                                 trade.id.clone(),
+                                (event.venue == MarketVenue::Hyperliquid)
+                                    .then_some(trade.executed_at_ms),
                             );
-                            if let Some(first) = seen.get(&key) {
-                                if first == trade && !conflicts.contains(&key) {
+                            if let Some((first, at)) = seen.get(&key) {
+                                if first == trade
+                                    && *at == event.exchange_at
+                                    && !conflicts.contains(&key)
+                                {
                                     report.duplicate_trades += 1;
                                 } else {
                                     report.conflicting_trades += 1;
@@ -51,7 +57,7 @@ impl<'a> Handler<'a> {
                                 }
                                 continue;
                             }
-                            seen.insert(key, trade.clone());
+                            seen.insert(key, (trade.clone(), event.exchange_at));
                         }
                         report.entries.push(ReplayEntry::Event { event });
                     }
@@ -62,6 +68,12 @@ impl<'a> Handler<'a> {
                 }
             }
         }
+        let entries = report.entries.iter().map(|entry| match entry {
+            ReplayEntry::Event { event } => Some(event.as_ref()),
+            ReplayEntry::Gap { .. } => None,
+        });
+        report.coverage = coverage::compare(entries.clone().flatten())?;
+        report.coinbase_grouping = grouping::score(entries)?;
         Ok(report)
     }
 }

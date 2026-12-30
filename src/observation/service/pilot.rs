@@ -33,6 +33,7 @@ impl Second {
         let sum = match trade.side {
             Side::Buy => &mut self.buy,
             Side::Sell => &mut self.sell,
+            Side::Unknown => return Ok(amount),
         };
         *sum = sum
             .checked_add(amount)
