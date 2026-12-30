@@ -18,13 +18,29 @@ pub struct Handler {
 impl Handler {
     pub fn handle(&self, command: Command) -> Result<IngestResult, Error> {
         let (key, session_id) = match &command.input {
-            FeedInput::Event(event) => (InstrumentKey::from(event.as_ref()), event.session_id),
+            FeedInput::Event(event) | FeedInput::TimedEvent { event, .. } => {
+                (InstrumentKey::from(event.as_ref()), event.session_id)
+            }
             FeedInput::Begin { key, session_id }
             | FeedInput::Subscribed { key, session_id }
+            | FeedInput::SubscribedAt {
+                key, session_id, ..
+            }
+            | FeedInput::Tick {
+                key, session_id, ..
+            }
+            | FeedInput::BookRecoveryStarted { key, session_id }
+            | FeedInput::BookResubscribed {
+                key, session_id, ..
+            }
             | FeedInput::End { key, session_id }
             | FeedInput::Gap {
                 key, session_id, ..
             } => (key.clone(), *session_id),
+        };
+        let observed_at = match &command.input {
+            FeedInput::TimedEvent { at, .. } => Some(*at),
+            _ => None,
         };
         let mut instruments = self.instruments.lock().map_err(|_| Error::Integrity)?;
         let state = instruments
@@ -39,12 +55,20 @@ impl Handler {
             state.liquidation_quality,
             state.heartbeat_quality,
         );
+        let was_book_ready = state.book_quality == Quality::Ready;
+        let is_tick = matches!(&command.input, FeedInput::Tick { .. });
         let mut ignored = state.retired.contains(&session_id);
         let mut reason = None;
         if state.session_id != session_id && !ignored {
             if matches!(
                 command.input,
-                FeedInput::Gap { .. } | FeedInput::Subscribed { .. } | FeedInput::End { .. }
+                FeedInput::Gap { .. }
+                    | FeedInput::Subscribed { .. }
+                    | FeedInput::SubscribedAt { .. }
+                    | FeedInput::Tick { .. }
+                    | FeedInput::BookRecoveryStarted { .. }
+                    | FeedInput::BookResubscribed { .. }
+                    | FeedInput::End { .. }
             ) {
                 ignored = true;
             } else {
@@ -57,6 +81,32 @@ impl Handler {
                     state.explicit_session = true;
                 }
                 FeedInput::Subscribed { .. } => state.subscribed(),
+                FeedInput::SubscribedAt { at, .. } => {
+                    if !state.transport_ready {
+                        state.subscribed_at = Some(at);
+                    }
+                    state.subscribed();
+                }
+                FeedInput::Tick { at, .. } => {
+                    let expired = state.expire(key.venue, at);
+                    if !expired.is_empty() {
+                        reason = Some(format!("Нет свежих данных: {expired:?}"));
+                    }
+                }
+                FeedInput::BookRecoveryStarted { .. } => {
+                    state.gap(SourceChannel::Book);
+                    state.book_recovery = true;
+                    state.book_quality = Quality::Recovering;
+                    reason = Some("Повторная подписка на стакан".into());
+                }
+                FeedInput::BookResubscribed { at, .. } => {
+                    if state.book_recovery {
+                        state.gap(SourceChannel::Book);
+                        state.book_recovery = false;
+                        state.book_quality = Quality::WarmingUp;
+                        state.observe(SourceChannel::Book, at);
+                    }
+                }
                 FeedInput::End { .. } => {
                     state.gap(SourceChannel::All);
                     reason = Some("Поток остановлен".into());
@@ -65,16 +115,25 @@ impl Handler {
                     state.gap(channel);
                     reason = Some(format!("Разрыв канала {channel:?}"));
                 }
-                FeedInput::Event(event) => {
+                FeedInput::Event(event) | FeedInput::TimedEvent { event, .. } => {
                     if !state.explicit_session {
                         state.subscribed();
                     }
                     let exchange_sequence = event.exchange_sequence;
+                    let channel = match &event.data {
+                        MarketData::Book(_) => SourceChannel::Book,
+                        MarketData::Ticker(_) => SourceChannel::Ticker,
+                        MarketData::Trade(_) => SourceChannel::Trades,
+                        MarketData::Liquidation(_) => SourceChannel::Liquidations,
+                        MarketData::Heartbeat { .. } => SourceChannel::Heartbeat,
+                    };
                     match event.data {
                         MarketData::Book(update) => {
                             let restart = update.update_kind == UpdateKind::Snapshot
                                 && update.update_id == Some(1);
-                            if !restart
+                            if state.book_recovery {
+                                ignored = true;
+                            } else if !restart
                                 && matches!((state.last_book_sequence, exchange_sequence),
                                 (Some(old), Some(new)) if new < old)
                             {
@@ -135,7 +194,7 @@ impl Handler {
                                 state.trades.insert(trade_key, (trade, event.exchange_at));
                                 if !matches!(
                                     state.trades_quality,
-                                    Quality::Degraded | Quality::Recovering
+                                    Quality::Degraded | Quality::Recovering | Quality::Stale
                                 ) {
                                     state.trades_quality = Quality::Ready;
                                 }
@@ -144,7 +203,7 @@ impl Handler {
                         MarketData::Liquidation(_) => {
                             if !matches!(
                                 state.liquidation_quality,
-                                Quality::Degraded | Quality::Recovering
+                                Quality::Degraded | Quality::Recovering | Quality::Stale
                             ) {
                                 state.liquidation_quality = Quality::Ready;
                             }
@@ -163,6 +222,12 @@ impl Handler {
                             }
                         }
                     }
+                    if !ignored
+                        && reason.is_none()
+                        && let Some(at) = observed_at
+                    {
+                        state.observe(channel, at);
+                    }
                 }
             }
         }
@@ -176,6 +241,14 @@ impl Handler {
             state.liquidation_quality,
             state.heartbeat_quality,
         );
+        let request_book_recovery = !ignored
+            && key.venue == MarketVenue::Bybit
+            && state.transport_ready
+            && (was_book_ready || is_tick)
+            && matches!(
+                state.book_quality,
+                Quality::Degraded | Quality::Recovering | Quality::Stale
+            );
         Ok(IngestResult {
             key,
             session_id: state.session_id,
@@ -191,6 +264,7 @@ impl Handler {
             heartbeat_quality: state.heartbeat_quality,
             flow_usable,
             book_usable: flow_usable && state.book_quality == Quality::Ready,
+            request_book_recovery,
             reason,
         })
     }

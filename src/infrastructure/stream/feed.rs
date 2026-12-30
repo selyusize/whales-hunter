@@ -7,10 +7,10 @@ use crate::{
     },
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use uuid::Uuid;
 
-pub(super) type Sink = Arc<dyn Fn(FeedInput) -> Result<(), Error> + Send + Sync>;
+pub(super) type Sink = Arc<dyn Fn(FeedInput) -> Result<Option<String>, Error> + Send + Sync>;
 
 pub(super) fn keys(venue: Venue) -> [InstrumentKey; 2] {
     let (venue, market, symbols) = match venue {
@@ -49,9 +49,18 @@ pub(super) fn begin(sink: &Sink, venue: Venue, session_id: Uuid) -> Result<(), E
     Ok(())
 }
 
-pub(super) fn subscribed(sink: &Sink, venue: Venue, session_id: Uuid) -> Result<(), Error> {
+pub(super) fn subscribed(
+    sink: &Sink,
+    venue: Venue,
+    session_id: Uuid,
+    at: Instant,
+) -> Result<(), Error> {
     for key in keys(venue) {
-        sink(FeedInput::Subscribed { key, session_id })?;
+        sink(FeedInput::SubscribedAt {
+            key,
+            session_id,
+            at,
+        })?;
     }
     Ok(())
 }
@@ -81,7 +90,9 @@ pub(super) fn ingest(
     frame: &RawFrame,
     channel: &str,
     value: &Value,
-) -> Result<(), Error> {
+    at: Instant,
+) -> Result<Vec<String>, Error> {
+    let mut recoveries = Vec::new();
     let decode = match frame.venue {
         Venue::Bybit => bybit::decode::decode,
         Venue::Binance => binance::decode::decode,
@@ -91,7 +102,12 @@ pub(super) fn ingest(
     match decode(frame) {
         Ok(events) => {
             for event in events {
-                sink(FeedInput::Event(Box::new(event)))?;
+                if let Some(symbol) = sink(FeedInput::TimedEvent {
+                    event: Box::new(event),
+                    at,
+                })? {
+                    recoveries.push(symbol);
+                }
             }
         }
         Err(error) => {
@@ -124,20 +140,69 @@ pub(super) fn ingest(
                         .all(|symbol| keys.iter().any(|key| key.symbol == *symbol))
             });
             for key in keys {
-                if !targeted
+                if (!targeted
                     || symbols
                         .as_ref()
-                        .is_some_and(|symbols| symbols.contains(&key.symbol.as_str()))
-                {
-                    sink(FeedInput::Gap {
+                        .is_some_and(|symbols| symbols.contains(&key.symbol.as_str())))
+                    && let Some(symbol) = sink(FeedInput::Gap {
                         key,
                         session_id: frame.session_id,
                         channel,
-                    })?;
+                    })?
+                {
+                    recoveries.push(symbol);
                 }
             }
             tracing::warn!(venue=%frame.venue, session_id=%frame.session_id, sequence=frame.sequence, %error, "Кадр записан, но не декодирован");
         }
+    }
+    Ok(recoveries)
+}
+
+pub(super) fn tick(
+    sink: &Sink,
+    venue: Venue,
+    session_id: Uuid,
+    at: Instant,
+) -> Result<Vec<String>, Error> {
+    let mut recoveries = Vec::new();
+    for key in keys(venue) {
+        if let Some(symbol) = sink(FeedInput::Tick {
+            key,
+            session_id,
+            at,
+        })? {
+            recoveries.push(symbol);
+        }
+    }
+    Ok(recoveries)
+}
+
+pub(super) fn recovery_started(sink: &Sink, symbol: &str, session_id: Uuid) -> Result<(), Error> {
+    if let Some(key) = keys(Venue::Bybit)
+        .into_iter()
+        .find(|key| key.symbol == symbol)
+    {
+        sink(FeedInput::BookRecoveryStarted { key, session_id })?;
+    }
+    Ok(())
+}
+
+pub(super) fn resubscribed(
+    sink: &Sink,
+    symbol: &str,
+    session_id: Uuid,
+    at: Instant,
+) -> Result<(), Error> {
+    if let Some(key) = keys(Venue::Bybit)
+        .into_iter()
+        .find(|key| key.symbol == symbol)
+    {
+        sink(FeedInput::BookResubscribed {
+            key,
+            session_id,
+            at,
+        })?;
     }
     Ok(())
 }

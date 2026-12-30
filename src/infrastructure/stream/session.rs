@@ -1,4 +1,4 @@
-use super::{Protocol, Status};
+use super::{Input, Protocol, Status};
 use crate::{RecorderConfig, infrastructure::archive::writer::RawFrame};
 use futures_util::{SinkExt, StreamExt};
 use std::{sync::atomic::Ordering, time::Duration};
@@ -14,8 +14,9 @@ pub(super) async fn receive(
     config: &mut RecorderConfig,
     protocol: &Protocol,
     session_id: Uuid,
-    tx: mpsc::Sender<RawFrame>,
+    tx: mpsc::Sender<Input>,
     mut status: watch::Receiver<Status>,
+    mut requests: mpsc::Receiver<serde_json::Value>,
 ) -> (&'static str, u64) {
     let mut sequence = 0;
     let result = tokio::select! {
@@ -38,6 +39,8 @@ pub(super) async fn receive(
     let mut ping = Instant::now() + Duration::from_secs(20);
     let mut pong_deadline = None;
     let mut pong = 0;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reason = loop {
         tokio::select! {
             biased;
@@ -61,13 +64,17 @@ pub(super) async fn receive(
                     ping=Instant::now()+Duration::from_secs(20);
                 }
             }
+            Some(request)=requests.recv()=>{
+                if !matches!(timeout(Duration::from_secs(5),socket.send(Message::text(request.to_string()))).await,Ok(Ok(()))){break "recovery_send";}
+            }
+            _=tick.tick()=>{ if tx.try_send(Input::Tick(std::time::Instant::now())).is_err(){break "queue";} }
             item=socket.next()=>{
                 let received_at=OffsetDateTime::now_utc();
                 match item {
                     Some(Ok(Message::Text(text)))=>{
                         sequence+=1;
                         let frame=RawFrame{venue:config.venue,session_id,sequence,received_at,adapter_version:env!("CARGO_PKG_VERSION").into(),payload:text.to_string()};
-                        if tx.try_send(frame).is_err(){break "queue";}
+                        if tx.try_send(Input::Frame(frame,std::time::Instant::now())).is_err(){break "queue";}
                         if config.ready.load(Ordering::Acquire){deadline=Instant::now()+Duration::from_secs(40);}
                     }
                     Some(Ok(Message::Ping(_)))=>{

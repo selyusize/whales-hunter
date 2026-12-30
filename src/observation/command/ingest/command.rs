@@ -26,5 +26,6 @@ pub struct IngestResult {
     pub heartbeat_quality: Quality,
     pub flow_usable: bool,
     pub book_usable: bool,
+    pub request_book_recovery: bool,
     pub reason: Option<String>,
 }

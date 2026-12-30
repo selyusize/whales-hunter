@@ -17,7 +17,7 @@ pub async fn record(config: RecorderConfig, listener: Arc<Listener>) -> Result<(
                 "Состояние источника изменилось"
             );
         }
-        Ok(())
+        Ok(result.request_book_recovery.then_some(result.key.symbol))
     });
     stream::run_with_sink(config, Some(sink)).await
 }

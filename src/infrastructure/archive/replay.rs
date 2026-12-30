@@ -32,6 +32,27 @@ impl ReplaySource for ArchiveReplay {
         let mut entries = Vec::new();
         let venue = segment.frames.last().map(|frame| frame.venue.into());
         for frame in segment.frames {
+            if matches!(frame.venue, Venue::Bybit)
+                && frame.payload.contains("whales-recover-")
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.payload)
+                && let Some(symbol) = value["req_id"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("whales-recover-"))
+                    .and_then(|id| id.split_once('-').map(|(symbol, _)| symbol))
+                    .filter(|symbol| matches!(*symbol, "BTCUSDT" | "ETHUSDT"))
+                && matches!(value["op"].as_str(), Some("subscribe" | "unsubscribe"))
+            {
+                if value["op"] == "unsubscribe" || value["success"] != true {
+                    entries.push(SourceEntry::Gap {
+                        venue: Some(frame.venue.into()),
+                        reason: format!(
+                            "Повторная подписка на стакан {symbol}: кадр {}",
+                            frame.sequence
+                        ),
+                    });
+                }
+                continue;
+            }
             let decode = match frame.venue {
                 Venue::Bybit => bybit::decode::decode,
                 Venue::Binance => binance::decode::decode,

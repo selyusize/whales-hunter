@@ -3,7 +3,10 @@ use crate::observation::entity::{
     market_event::market_event::{MarketEvent, MarketKind, MarketVenue, Trade},
     ticker::ticker::Ticker,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, Instant},
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -31,9 +34,10 @@ pub enum Quality {
     Ready,
     Degraded,
     Recovering,
+    Stale,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SourceChannel {
     All,
     Trades,
@@ -45,6 +49,29 @@ pub enum SourceChannel {
 
 pub enum FeedInput {
     Event(Box<MarketEvent>),
+    TimedEvent {
+        event: Box<MarketEvent>,
+        at: Instant,
+    },
+    SubscribedAt {
+        key: InstrumentKey,
+        session_id: Uuid,
+        at: Instant,
+    },
+    Tick {
+        key: InstrumentKey,
+        session_id: Uuid,
+        at: Instant,
+    },
+    BookRecoveryStarted {
+        key: InstrumentKey,
+        session_id: Uuid,
+    },
+    BookResubscribed {
+        key: InstrumentKey,
+        session_id: Uuid,
+        at: Instant,
+    },
     Begin {
         key: InstrumentKey,
         session_id: Uuid,
@@ -75,10 +102,13 @@ pub(crate) struct InstrumentState {
     pub book: Book,
     pub ticker: Ticker,
     pub book_quality: Quality,
+    pub book_recovery: bool,
     pub trades_quality: Quality,
     pub ticker_quality: Quality,
     pub liquidation_quality: Quality,
     pub heartbeat_quality: Quality,
+    pub subscribed_at: Option<Instant>,
+    pub last_seen: HashMap<SourceChannel, Instant>,
     pub last_book_sequence: Option<u64>,
     pub last_ticker_sequence: Option<u64>,
     pub last_heartbeat_id: Option<u64>,
@@ -96,10 +126,13 @@ impl InstrumentState {
             book: Book::default(),
             ticker: Ticker::default(),
             book_quality: Quality::Connecting,
+            book_recovery: false,
             trades_quality: Quality::Connecting,
             ticker_quality: Quality::Connecting,
             liquidation_quality: Quality::Connecting,
             heartbeat_quality: Quality::Connecting,
+            subscribed_at: None,
+            last_seen: HashMap::new(),
             last_book_sequence: None,
             last_ticker_sequence: None,
             last_heartbeat_id: None,
@@ -145,8 +178,12 @@ impl InstrumentState {
         if channel == SourceChannel::All {
             self.transport_ready = false;
             self.explicit_session = true;
+            self.subscribed_at = None;
+            self.last_seen.clear();
+            self.book_recovery = false;
         }
         if matches!(channel, SourceChannel::All | SourceChannel::Book) {
+            self.last_seen.remove(&SourceChannel::Book);
             self.book.reset();
             self.book_quality = Quality::Degraded;
             self.last_book_sequence = None;
@@ -158,6 +195,7 @@ impl InstrumentState {
             self.trades_quality = Quality::Degraded;
         }
         if matches!(channel, SourceChannel::All | SourceChannel::Ticker) {
+            self.last_seen.remove(&SourceChannel::Ticker);
             self.ticker.reset();
             self.ticker_quality = Quality::Degraded;
             self.last_ticker_sequence = None;
@@ -169,5 +207,68 @@ impl InstrumentState {
             self.heartbeat_quality = Quality::Degraded;
             self.last_heartbeat_id = None;
         }
+    }
+}
+
+impl InstrumentState {
+    pub fn observe(&mut self, channel: SourceChannel, at: Instant) {
+        let last = self.last_seen.entry(channel).or_insert(at);
+        *last = (*last).max(at);
+    }
+
+    pub fn expire(&mut self, venue: MarketVenue, at: Instant) -> Vec<SourceChannel> {
+        let Some(since) = self.subscribed_at.filter(|_| self.transport_ready) else {
+            return Vec::new();
+        };
+        let mut expired = Vec::new();
+        for (channel, quality, seconds, supported) in [
+            (SourceChannel::Trades, self.trades_quality, 30, true),
+            (
+                SourceChannel::Book,
+                self.book_quality,
+                5,
+                matches!(venue, MarketVenue::Bybit | MarketVenue::Coinbase),
+            ),
+            (
+                SourceChannel::Ticker,
+                self.ticker_quality,
+                5,
+                venue == MarketVenue::Bybit,
+            ),
+            (
+                SourceChannel::Heartbeat,
+                self.heartbeat_quality,
+                5,
+                venue == MarketVenue::Coinbase,
+            ),
+        ] {
+            if !supported
+                || !matches!(
+                    quality,
+                    Quality::Ready | Quality::WarmingUp | Quality::Connecting
+                )
+            {
+                continue;
+            }
+            let last = self
+                .last_seen
+                .get(&channel)
+                .copied()
+                .unwrap_or(since)
+                .max(since);
+            if at.saturating_duration_since(last) < Duration::from_secs(seconds) {
+                continue;
+            }
+            self.gap(channel);
+            match channel {
+                SourceChannel::Trades => self.trades_quality = Quality::Stale,
+                SourceChannel::Book => self.book_quality = Quality::Stale,
+                SourceChannel::Ticker => self.ticker_quality = Quality::Stale,
+                SourceChannel::Heartbeat => self.heartbeat_quality = Quality::Stale,
+                _ => {}
+            }
+            expired.push(channel);
+        }
+        expired
     }
 }

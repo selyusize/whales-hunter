@@ -95,6 +95,15 @@ pub fn decode(frame: &RawFrame) -> Result<Vec<MarketEvent>, DecodeError> {
         return Err(DecodeError::Invalid("venue"));
     }
     let value: Value = serde_json::from_str(&frame.payload)?;
+    if value["req_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("whales-recover-"))
+        && matches!(value["op"].as_str(), Some("subscribe" | "unsubscribe"))
+        && value["success"] == true
+    {
+        return Ok(Vec::new());
+    }
+
     if value.get("op").is_some() {
         return match (value["op"].as_str(), value["success"].as_bool()) {
             (Some("subscribe"), Some(true)) if value["req_id"] == "1" => Ok(Vec::new()),

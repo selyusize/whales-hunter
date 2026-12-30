@@ -4,10 +4,11 @@ use super::{
 };
 use crate::{Error, RecorderConfig, Venue};
 mod feed;
+mod recovery;
 mod report;
 mod session;
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
@@ -22,6 +23,11 @@ pub(crate) enum Event<'a> {
     Pong,
     Data(&'a str, Option<i64>),
     Rejected,
+}
+
+enum Input {
+    Frame(RawFrame, Instant),
+    Tick(Instant),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -60,16 +66,35 @@ pub(crate) async fn run_with_sink(
             feed::begin(sink, venue, session_id)?;
         }
         tracing::info!(%venue,%session_id,state="connecting","Подключение публичного потока");
-        let (tx, mut rx) = mpsc::channel::<RawFrame>(256);
+        let (tx, mut rx) = mpsc::channel::<Input>(256);
         let (feedback, status) = watch::channel(Status::default());
+        let (outbound, requests) = mpsc::channel::<Value>(8);
         let parse = protocol.parse;
         let worker_sink = sink.clone();
         let span = tracing::Span::current();
         let worker = tokio::task::spawn_blocking(move || -> Result<_, Error> {
             let _guard = span.enter();
-            while let Some(frame) = rx.blocking_recv() {
+            let mut recovery = recovery::Recovery::default();
+            while let Some(input) = rx.blocking_recv() {
+                let (frame, at) = match input {
+                    Input::Frame(frame, at) => (frame, at),
+                    Input::Tick(at) => {
+                        if let Some(sink) = &worker_sink {
+                            for symbol in feed::tick(sink, venue, session_id, at)? {
+                                recovery.request(symbol, at, &outbound, sink, session_id)?;
+                            }
+                        }
+                        continue;
+                    }
+                };
                 writer.append(&frame)?;
                 let json = serde_json::from_str::<Value>(&frame.payload);
+                if matches!(venue, Venue::Bybit)
+                    && let (Some(sink), Ok(value)) = (&worker_sink, &json)
+                    && recovery.response(value, at, &outbound, sink, session_id)?
+                {
+                    continue;
+                }
                 let event = json.as_ref().map_or(Event::Rejected, parse);
                 match event {
                     Event::Ack(bits) => {
@@ -79,7 +104,7 @@ pub(crate) async fn run_with_sink(
                             && previous | bits == 3
                             && let Some(sink) = &worker_sink
                         {
-                            feed::subscribed(sink, venue, session_id)?;
+                            feed::subscribed(sink, venue, session_id, at)?;
                         }
                     }
                     Event::Pong => {
@@ -92,7 +117,9 @@ pub(crate) async fn run_with_sink(
                         if !report.count(&frame, channel, ms, &writer)? {
                             feedback.send_modify(|s| s.rejected = true);
                         } else if let (Some(sink), Ok(value)) = (&worker_sink, &json) {
-                            feed::ingest(sink, &frame, channel, value)?;
+                            for symbol in feed::ingest(sink, &frame, channel, value, at)? {
+                                recovery.request(symbol, at, &outbound, sink, session_id)?;
+                            }
                         }
                     }
                 }
@@ -100,7 +127,7 @@ pub(crate) async fn run_with_sink(
             Ok((writer, report))
         });
         let (reason, sequence) =
-            session::receive(&mut config, &protocol, session_id, tx, status).await;
+            session::receive(&mut config, &protocol, session_id, tx, status, requests).await;
         let finished = worker.await?;
         if let Some(sink) = &sink {
             feed::finish(sink, venue, session_id, reason)?;

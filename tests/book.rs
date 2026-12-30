@@ -382,3 +382,263 @@ async fn reconnect_requires_fresh_snapshot_on_recorded_frames()
     task.await??;
     Ok(())
 }
+
+fn timed(input: FeedInput, at: std::time::Instant) -> FeedInput {
+    match input {
+        FeedInput::Event(event) => FeedInput::TimedEvent { event, at },
+        other => other,
+    }
+}
+
+#[test]
+fn silent_book_expires_without_disabling_fresh_trades_or_other_symbol()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+    let listener = listener();
+    let now = Instant::now();
+    let session = Uuid::new_v4();
+    for symbol in ["BTCUSDT", "ETHUSDT"] {
+        listener.listen(FeedInput::Begin {
+            key: key(symbol),
+            session_id: session,
+        })?;
+        listener.listen(FeedInput::SubscribedAt {
+            key: key(symbol),
+            session_id: session,
+            at: now,
+        })?;
+        listener.listen(timed(event(symbol, session, 1, trade()), now))?;
+        listener.listen(timed(
+            event(symbol, session, 2, MarketData::Book(snapshot(1))),
+            now,
+        ))?;
+    }
+    let fresh = now + Duration::from_secs(4);
+    listener.listen(timed(
+        event("BTCUSDT", session, 3, MarketData::Book(delta(2))),
+        fresh,
+    ))?;
+    let tick = now + Duration::from_secs(6);
+    let eth = listener.listen(FeedInput::Tick {
+        key: key("ETHUSDT"),
+        session_id: session,
+        at: tick,
+    })?;
+    assert_eq!(eth.book_quality, Quality::Stale);
+    assert!(eth.request_book_recovery);
+    assert!(eth.flow_usable && !eth.book_usable && eth.book.is_none());
+    let btc = listener.listen(FeedInput::Tick {
+        key: key("BTCUSDT"),
+        session_id: session,
+        at: tick,
+    })?;
+    assert!(btc.book_usable && btc.flow_usable);
+    assert!(!btc.request_book_recovery);
+    let eth = listener.listen(timed(
+        event("ETHUSDT", session, 3, MarketData::Book(delta(2))),
+        tick,
+    ))?;
+    assert!(!eth.book_usable);
+    let eth = listener.listen(timed(
+        event("ETHUSDT", session, 4, MarketData::Book(snapshot(3))),
+        tick,
+    ))?;
+    assert!(eth.book_usable);
+    Ok(())
+}
+
+#[test]
+fn trade_silence_blocks_flow_and_liquidation_silence_is_not_a_gap()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+    let listener = listener();
+    let now = Instant::now();
+    let session = Uuid::new_v4();
+    listener.listen(FeedInput::Begin {
+        key: key("BTCUSDT"),
+        session_id: session,
+    })?;
+    listener.listen(FeedInput::SubscribedAt {
+        key: key("BTCUSDT"),
+        session_id: session,
+        at: now,
+    })?;
+    listener.listen(timed(event("BTCUSDT", session, 1, trade()), now))?;
+    listener.listen(timed(
+        event("BTCUSDT", session, 2, MarketData::Book(snapshot(1))),
+        now + Duration::from_secs(29),
+    ))?;
+    let state = listener.listen(FeedInput::Tick {
+        key: key("BTCUSDT"),
+        session_id: session,
+        at: now + Duration::from_secs(31),
+    })?;
+    assert_eq!(state.trades_quality, Quality::Stale);
+    assert_eq!(state.book_quality, Quality::Ready);
+    assert_ne!(state.liquidation_quality, Quality::Stale);
+    assert!(!state.flow_usable && !state.book_usable);
+    let MarketData::Trade(mut fresh) = trade() else {
+        return Err("нет сделки".into());
+    };
+    fresh.id = "2".into();
+    let state = listener.listen(timed(
+        event("BTCUSDT", session, 3, MarketData::Trade(fresh)),
+        now + Duration::from_secs(32),
+    ))?;
+    assert!(!state.flow_usable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bybit_recovers_only_invalid_book_after_confirmed_resubscribe()
+-> Result<(), Box<dyn std::error::Error>> {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+    use tokio::{net::TcpListener, sync::watch, time::timeout};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let dir = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let (stop, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Bybit,
+        format!("ws://{}", server.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let ready = config.ready.clone();
+    let listener = Arc::new(listener());
+    let task = tokio::spawn(record_with_listener(config, listener.clone()));
+    let mut socket =
+        accept_async(timeout(Duration::from_secs(5), server.accept()).await??.0).await?;
+    socket.next().await.ok_or("нет подписки")??;
+    socket
+        .send(Message::text(
+            r#"{"op":"subscribe","success":true,"req_id":"1"}"#,
+        ))
+        .await?;
+    for symbol in ["BTCUSDT", "ETHUSDT"] {
+        let trade = include_str!("fixtures/bybit-trade.json").replace("BTCUSDT", symbol);
+        let book = include_str!("fixtures/book.json").replace("BTCUSDT", symbol);
+        socket.send(Message::text(trade)).await?;
+        socket.send(Message::text(book)).await?;
+    }
+    let state = |symbol| {
+        listener.listen(FeedInput::Tick {
+            key: key(symbol),
+            session_id: Uuid::nil(),
+            at: Instant::now(),
+        })
+    };
+    timeout(Duration::from_secs(3), async {
+        while !(ready.load(Ordering::Acquire)
+            && state("BTCUSDT")?.book_usable
+            && state("ETHUSDT")?.book_usable)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, whales::Error>(())
+    })
+    .await??;
+    let mut eth: Value =
+        serde_json::from_str(&include_str!("fixtures/book.json").replace("BTCUSDT", "ETHUSDT"))?;
+    eth["type"] = json!("delta");
+    eth["data"]["u"] = json!(2);
+    eth["data"]["seq"] = json!(13);
+    eth["data"]["b"] = json!([["103", "1"]]);
+    eth["data"]["a"] = json!([]);
+    socket.send(Message::text(eth.to_string())).await?;
+    let unsub: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .ok_or("нет отписки")??
+            .to_text()?,
+    )?;
+    assert_eq!(unsub["op"], "unsubscribe");
+    assert_eq!(unsub["args"], json!(["orderbook.50.ETHUSDT"]));
+    assert!(state("BTCUSDT")?.book_usable);
+    assert!(!state("ETHUSDT")?.book_usable);
+    socket
+        .send(Message::text(
+            json!({"op":"unsubscribe","success":true,"req_id":unsub["req_id"]}).to_string(),
+        ))
+        .await?;
+    let sub: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .ok_or("нет подписки")??
+            .to_text()?,
+    )?;
+    assert_eq!(sub["op"], "subscribe");
+    assert_eq!(sub["args"], json!(["orderbook.50.ETHUSDT"]));
+    let mut book: Value = serde_json::from_str(include_str!("fixtures/book.json"))?;
+    book["data"]["u"] = json!(3);
+    book["data"]["seq"] = json!(14);
+    let early = book.to_string().replace("BTCUSDT", "ETHUSDT");
+    socket.send(Message::text(early.clone())).await?;
+    socket.send(Message::text(book.to_string())).await?;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let btc = state("BTCUSDT")?;
+            if btc
+                .book
+                .as_ref()
+                .is_some_and(|book| book.update_id == Some(3))
+            {
+                assert!(btc.book_usable);
+                assert!(!state("ETHUSDT")?.book_usable);
+                break Ok::<_, whales::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    socket
+        .send(Message::text(
+            json!({"op":"subscribe","success":true,"req_id":sub["req_id"]}).to_string(),
+        ))
+        .await?;
+    socket.send(Message::text(early)).await?;
+    timeout(Duration::from_secs(3), async {
+        while !state("ETHUSDT")?.book_usable {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, whales::Error>(())
+    })
+    .await??;
+    assert!(ready.load(Ordering::Acquire) && state("BTCUSDT")?.book_usable);
+    stop.send(true)?;
+    task.await??;
+    let path = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "zst"))
+        .ok_or("нет архива")?;
+    let frames = read_segment(&path)?;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.payload.contains("whales-recover-"))
+    );
+    let replayed = replay(ReplayInput {
+        segments: vec![path],
+    })?;
+    assert!(
+        replayed
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, ReplayEntry::Gap { reason, .. }
+        if reason.contains("Повторная подписка") && reason.contains("ETHUSDT")))
+    );
+    assert!(
+        !replayed
+            .entries
+            .iter()
+            .any(|entry| matches!(entry,ReplayEntry::Gap{reason,..} if reason.contains("op")))
+    );
+    Ok(())
+}
