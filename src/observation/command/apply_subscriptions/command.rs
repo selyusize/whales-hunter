@@ -21,6 +21,7 @@ pub struct Planned {
 }
 
 pub struct Update {
+    pub bindings: Vec<crate::observation::entity::subscription::watermark::Binding>,
     pub requests: Vec<Planned>,
     pub candidates: Vec<(String, u64)>,
 }

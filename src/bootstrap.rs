@@ -743,6 +743,7 @@ pub async fn run_bybit_application(
     crate::event_register::subscription_runtime::run(
         config,
         listener,
+        None,
         crate::event_register::subscription_runtime::Snapshots::External(snapshots),
         journal,
         notices,
@@ -762,6 +763,7 @@ pub async fn run_bybit_application_with_repository<R>(
 where
     R: crate::observation::entity::subscription::repository::SnapshotRepository
         + crate::observation::entity::subscription::repository::ConfirmRepository
+        + crate::observation::entity::subscription::repository::StatusRepository
         + 'static,
 {
     use crate::{
@@ -783,6 +785,9 @@ where
         catalog,
         Some(repository.clone()),
     ));
+    let status = crate::listener::observation::publish_status::handler::Listener::new(
+        crate::observation::command::publish_status::handler::Handler::new(repository.clone()),
+    );
     let (sender, snapshots) = tokio::sync::mpsc::channel(1);
     let poller = tokio::spawn(async move {
         let fetcher = Fetcher::new(repository.as_ref());
@@ -805,6 +810,7 @@ where
     let outcome = subscription_runtime::run(
         config,
         listener,
+        Some(status),
         Snapshots::Captured(snapshots),
         journal,
         notices,

@@ -293,6 +293,8 @@ async fn rejected_ack_never_produces_a_candidate_or_a_closed_control_journal()
 }
 
 fn runtime_catalog() -> ProfileCatalog {
+    let trained = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let trained = trained.div_euclid(86_400_000) * 86_400_000;
     ProfileCatalog::new(vec![(
         "flow".into(),
         ResearchProfile {
@@ -304,8 +306,8 @@ fn runtime_catalog() -> ProfileCatalog {
                 },
                 duration_ms: 1000,
                 step_ms: 1000,
-                trained_until_ms: 0,
-                available_at_ms: 0,
+                trained_until_ms: trained,
+                available_at_ms: trained,
                 single: None,
                 net: Some(Decimal::ONE),
             },
@@ -415,10 +417,14 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
         "../migrations/004_subscription_application.sql"
     ))
     .await?;
+    db.batch_execute(include_str!("../migrations/006_runtime_watermark.sql"))
+        .await?;
     let mut apply = app.clone();
     apply.user("whales_apply").password("local-apply");
-    let repository = Arc::new(PostgresApplicationRepository::new(pool(apply)));
-    let api = PostgresSubscriptionRepository::new(pool(app));
+    let apply_pool = pool(apply);
+    let repository = Arc::new(PostgresApplicationRepository::new(apply_pool.clone()));
+    let app_pool = pool(app);
+    let api = PostgresSubscriptionRepository::new(app_pool.clone());
     let set = SetHandler::new(&api);
     let get = GetFetcher::new(&api);
     let query = |id: &str, revision| GetQuery {
@@ -481,6 +487,33 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
         ))
         .await?;
     candidates(&mut rx, &[("one", 1), ("two", 1)]).await;
+    let watermark = get.fetch(query("one", None)).await?;
+    assert_eq!(
+        watermark.instruments[0].state, "warming_up",
+        "applied revision does not expose actual source state"
+    );
+    assert!(watermark.instruments[0].last_successful_frame.is_none());
+    let controller = apply_pool.get().await?;
+    let old_session: String = db
+        .query_one("SELECT session_id::text FROM whales.runtime_watermark", &[])
+        .await?
+        .get(0);
+    let outsider = uuid::Uuid::new_v4().to_string();
+    assert!(
+        !controller
+            .query_one("SELECT whales.claim_bybit_watermark($1)", &[&outsider])
+            .await?
+            .get::<_, bool>(0)
+    );
+    assert!(
+        app_pool
+            .get()
+            .await?
+            .query_one("SELECT whales.claim_bybit_watermark($1)", &[&outsider])
+            .await
+            .is_err()
+    );
+
     assert_eq!(
         get.fetch(query("one", None)).await?.applied_revision,
         Some(1)
@@ -581,6 +614,63 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
         get.fetch(query("one", None)).await?.applied_revision,
         Some(3)
     );
+    let reenabled = get.fetch(query("one", None)).await?;
+    assert_eq!(reenabled.instruments[0].state, "warming_up");
+    assert!(reenabled.instruments[0].last_successful_frame.is_none());
+    let wall = || (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let trade = |id: &str, ms: i64| json!({"i":id,"T":ms,"s":"BTCUSDT","S":"Buy","p":"100","v":"1","BT":false});
+    let warmup = wall();
+    socket.send(Message::text(json!({"topic":"publicTrade.BTCUSDT","ts":warmup,"data":[trade("wm-warm1",warmup),trade("wm-warm2",warmup)]}).to_string())).await?;
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    let fresh = wall();
+    socket.send(Message::text(json!({"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":fresh,"cts":fresh,"data":{"s":"BTCUSDT","u":1,"seq":1,"b":[["99","1"]],"a":[["100","2"]]}}).to_string())).await?;
+    socket.send(Message::text(json!({"topic":"tickers.BTCUSDT","type":"snapshot","ts":fresh,"cs":1,"data":{"symbol":"BTCUSDT","markPrice":"100"}}).to_string())).await?;
+    let frame = json!({"topic":"publicTrade.BTCUSDT","ts":fresh,"data":[trade("wm-fresh",fresh)]})
+        .to_string();
+    socket.send(Message::text(frame.clone())).await?;
+    let timestamp = timeout(Duration::from_secs(3), async {
+        loop {
+            let item = get
+                .fetch(query("one", None))
+                .await
+                .unwrap()
+                .instruments
+                .remove(0);
+            if item.state == "complete"
+                && let Some(frame) = item.last_successful_frame
+                && time::OffsetDateTime::parse(
+                    &frame,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap()
+                .unix_timestamp_nanos()
+                    / 1_000_000
+                    >= i128::from(fresh)
+            {
+                break frame;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    socket.send(Message::text(frame)).await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        get.fetch(query("one", None)).await?.instruments[0]
+            .last_successful_frame
+            .as_deref(),
+        Some(timestamp.as_str())
+    );
+    assert!(
+        get.fetch(query("one", Some(3))).await?.instruments[0]
+            .last_successful_frame
+            .is_none()
+    );
+
+    let rows: Value = db
+        .query_one("SELECT rows FROM whales.runtime_watermark", &[])
+        .await?
+        .get(0);
     db.batch_execute("REVOKE SELECT ON whales.subscriptions FROM whales_apply")
         .await?;
     candidates(&mut rx, &[]).await;
@@ -589,6 +679,70 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
     let last = get.fetch(query("one", None)).await?;
     assert_eq!(last.applied_revision, Some(3));
     assert_eq!(last.instruments[0].state, "unknown");
+    let new_session = uuid::Uuid::new_v4().to_string();
+    assert!(
+        controller
+            .query_one("SELECT whales.claim_bybit_watermark($1)", &[&new_session])
+            .await?
+            .get::<_, bool>(0)
+    );
+    let now = time::OffsetDateTime::now_utc();
+    assert!(
+        !controller
+            .query_one(
+                "SELECT whales.replace_bybit_watermark($1,99,$2,$3)",
+                &[&old_session, &now, &rows]
+            )
+            .await?
+            .get::<_, bool>(0)
+    );
+    assert!(
+        controller
+            .query_one(
+                "SELECT whales.replace_bybit_watermark($1,1,$2,$3)",
+                &[&new_session, &now, &rows]
+            )
+            .await?
+            .get::<_, bool>(0)
+    );
+    assert!(
+        !controller
+            .query_one(
+                "SELECT whales.replace_bybit_watermark($1,1,$2,$3)",
+                &[&new_session, &now, &rows]
+            )
+            .await?
+            .get::<_, bool>(0)
+    );
+    assert_eq!(
+        get.fetch(query("one", None)).await?.instruments[0].state,
+        "complete"
+    );
+    db.execute(
+        "UPDATE whales.runtime_watermark SET lease_until=clock_timestamp()-interval '1 second'",
+        &[],
+    )
+    .await?;
+    assert_eq!(
+        get.fetch(query("one", None)).await?.instruments[0].state,
+        "unknown"
+    );
+    assert!(
+        !controller
+            .query_one("SELECT whales.claim_bybit_watermark($1)", &[&old_session])
+            .await?
+            .get::<_, bool>(0)
+    );
+    assert!(
+        !controller
+            .query_one(
+                "SELECT whales.replace_bybit_watermark($1,2,$2,$3)",
+                &[&new_session, &now, &rows]
+            )
+            .await?
+            .get::<_, bool>(0)
+    );
+
     assert_eq!(
         get.fetch(query("two", None)).await?.applied_revision,
         Some(2)
@@ -623,6 +777,13 @@ async fn stale_confirmation_fails_closed_after_ack() -> Result<(), Box<dyn std::
         async fn confirm(&self, _: Confirmation<'_>) -> Result<bool, Error> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             Ok(false)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl whales::subscriptions::StatusRepository for Stale {
+        async fn apply_status(&self, _: whales::subscriptions::StatusInput) -> Result<bool, Error> {
+            Ok(true)
         }
     }
 

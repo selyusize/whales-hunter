@@ -144,8 +144,9 @@ pub mod subscriptions {
             application::{Application, Confirmation, Operation, Request, SupportedProfiles},
             dto::{PutRequest, SubscriptionDto},
             profile_catalog::ProfileCatalog,
-            repository::{ConfirmRepository, Repository, SnapshotRepository},
+            repository::{ConfirmRepository, Repository, SnapshotRepository, StatusRepository},
             subscription::{Declaration, EventType, Principal, Spec},
+            watermark::{Instrument as RuntimeInstrument, State as RuntimeState, StatusInput},
         },
         error::SubscriptionError as Error,
         query::{

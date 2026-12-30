@@ -38,6 +38,29 @@ impl<R: Repository> Fetcher<R> {
             current
         };
         result.authorize(&query.principal)?;
-        Ok(result.into())
+        let rows = if query.revision.is_none()
+            && result.spec.enabled
+            && result.applied_revision == Some(result.revision)
+        {
+            self.subscriptions.instrument_status(&result).await?
+        } else {
+            Vec::new()
+        };
+        let mut dto = SubscriptionDto::from(result);
+        for row in rows {
+            let item = dto
+                .instruments
+                .iter_mut()
+                .find(|item| item.symbol == row.symbol)
+                .ok_or(SubscriptionError::Corrupt("watermark symbol".into()))?;
+            item.state = row.state.label();
+            item.reason = row.state.reason();
+            item.last_successful_frame = row
+                .last_successful_frame
+                .map(|frame| frame.format(&time::format_description::well_known::Rfc3339))
+                .transpose()
+                .map_err(|e| SubscriptionError::Corrupt(e.to_string()))?;
+        }
+        Ok(dto)
     }
 }

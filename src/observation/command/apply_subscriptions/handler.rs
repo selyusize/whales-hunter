@@ -4,7 +4,7 @@ use crate::{
     observation::{
         entity::subscription::{
             application::Application, profile_catalog::ProfileCatalog,
-            repository::ConfirmRepository,
+            repository::ConfirmRepository, subscription::EventType, watermark::Binding,
         },
         error::SubscriptionError,
     },
@@ -61,6 +61,7 @@ impl Handler {
         }
         let Some(snapshot) = snapshot else {
             return Ok(Update {
+                bindings: Vec::new(),
                 requests: Vec::new(),
                 candidates: Vec::new(),
             });
@@ -105,7 +106,27 @@ impl Handler {
             }
             confirmed.clone_from(&candidates);
         }
+        let bindings = snapshot
+            .iter()
+            .filter(|row| {
+                row.spec.enabled
+                    && candidates
+                        .binary_search(&(row.id.clone(), row.revision))
+                        .is_ok()
+            })
+            .flat_map(|row| {
+                row.spec.instrument_keys().map(move |key| Binding {
+                    id: row.id.clone(),
+                    revision: row.revision,
+                    key,
+                    profile: row.spec.profile.clone(),
+                    single: row.spec.events.contains(&EventType::LargeTrade),
+                    net: row.spec.events.contains(&EventType::FlowBurst),
+                })
+            })
+            .collect();
         Ok(Update {
+            bindings,
             requests,
             candidates,
         })

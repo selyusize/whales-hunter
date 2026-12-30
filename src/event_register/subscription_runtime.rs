@@ -1,10 +1,14 @@
 use super::concurrent_journal_input;
 use crate::{
     Error, FeedInput, IngestHandler, IngestListener, IngestResult, InstrumentKey, JournalWriter,
-    MarketKind, MarketVenue, RecorderConfig, ResearchObservation, SourceChannel, Venue,
+    MarketData, MarketKind, MarketVenue, Quality, RecorderConfig, ResearchObservation,
+    SourceChannel, Venue,
     infrastructure::stream::dynamic::{self, TransportNotice},
     listener::observation::apply_subscription::handler::{
         Declaration, Input, Listener, Operation, Request,
+    },
+    listener::observation::publish_status::handler::{
+        Binding, Instrument, Listener as StatusListener, State, StatusInput,
     },
 };
 use std::{
@@ -37,6 +41,94 @@ struct Work {
 struct Finished {
     result: IngestResult,
     completion: Option<Request>,
+    generation: Option<Uuid>,
+    last_trade: Option<time::OffsetDateTime>,
+    observed_at: Instant,
+}
+struct SourceView {
+    session_id: Uuid,
+    transport_ready: bool,
+    flow_usable: bool,
+    trades_quality: Quality,
+    named_detectors: HashMap<String, (bool, bool, bool)>,
+    generation: Option<Uuid>,
+    last_trade: Option<time::OffsetDateTime>,
+    observed_at: Instant,
+}
+
+async fn publish_status(
+    status: &StatusListener,
+    session: Uuid,
+    sequence: &mut u64,
+    bindings: &[Binding],
+    views: &HashMap<InstrumentKey, SourceView>,
+    physical: &HashMap<InstrumentKey, Uuid>,
+    activations: &HashMap<(InstrumentKey, String), Uuid>,
+) -> Result<(), Error> {
+    let mut rows = Vec::new();
+    for binding in bindings {
+        let Some(view) = views.get(&binding.key) else {
+            continue;
+        };
+        let Some(generation) = physical.get(&binding.key).copied() else {
+            continue;
+        };
+        let Some(activation) = activations
+            .get(&(binding.key.clone(), binding.profile.clone()))
+            .copied()
+        else {
+            continue;
+        };
+        if view.generation != Some(generation)
+            || view.session_id != session
+            || view.observed_at.elapsed() >= Duration::from_secs(2)
+        {
+            continue;
+        }
+        let ready = view.named_detectors.get(&binding.profile);
+        let state = if !view.transport_ready {
+            State::Connecting
+        } else {
+            match view.trades_quality {
+                Quality::Connecting | Quality::WarmingUp => State::WarmingUp,
+                Quality::Degraded => State::Degraded,
+                Quality::Recovering => State::Recovering,
+                Quality::Stale => State::Stale,
+                Quality::Ready
+                    if view.flow_usable
+                        && view.last_trade.is_some()
+                        && ready.is_some_and(|r| {
+                            r.0 && (!binding.single || r.1) && (!binding.net || r.2)
+                        }) =>
+                {
+                    State::Complete
+                }
+                Quality::Ready => State::WarmingUp,
+            }
+        };
+        rows.push(Instrument {
+            id: binding.id.clone(),
+            revision: binding.revision,
+            symbol: binding.key.symbol.clone(),
+            generation,
+            activation,
+            state,
+            last_successful_frame: view.last_trade,
+        });
+    }
+    *sequence = sequence.checked_add(1).ok_or(Error::Integrity)?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.listen(StatusInput::Replace {
+            session,
+            sequence: *sequence,
+            captured_at: time::OffsetDateTime::now_utc(),
+            rows,
+        }),
+    )
+    .await
+    .map_err(|_| Error::Integrity)?
+    .map_err(|_| Error::Integrity)
 }
 
 fn enqueue(
@@ -55,6 +147,7 @@ fn enqueue(
 pub(crate) async fn run(
     config: RecorderConfig,
     application: Listener,
+    status: Option<StatusListener>,
     mut snapshots: Snapshots,
     journal: JournalWriter,
     notices: mpsc::Sender<ApplicationNotice>,
@@ -69,6 +162,7 @@ pub(crate) async fn run(
     let mut queues = HashMap::new();
     let mut workers = JoinSet::new();
     let (results, mut finished) = mpsc::channel::<Finished>(CAPACITY);
+    let collect_status = status.is_some();
     for symbol in ["BTCUSDT", "ETHUSDT"] {
         let key = InstrumentKey {
             venue: MarketVenue::Bybit,
@@ -81,10 +175,56 @@ pub(crate) async fn run(
         let journal = journal.clone();
         let results = results.clone();
         workers.spawn_blocking(move || -> Result<(), Error> {
+            let mut generation = None;
+            let mut last_trade = None;
             while let Some(work) = rx.blocking_recv() {
+                let (at, trade, boundary, tick) = match &work.input {
+                    FeedInput::SubscriptionBoundary {
+                        request_id,
+                        subscribe,
+                        at,
+                        ..
+                    } => (*at, None, Some(subscribe.then_some(*request_id)), false),
+                    FeedInput::TimedEvent { event, at } => (
+                        *at,
+                        if matches!(event.data, MarketData::Trade(_)) {
+                            event.received_at
+                        } else {
+                            None
+                        },
+                        None,
+                        false,
+                    ),
+                    FeedInput::Tick { at, .. } => (*at, None, None, true),
+                    FeedInput::ActivateProfile { at, .. } => (*at, None, None, false),
+                    _ => (Instant::now(), None, None, false),
+                };
                 let result =
                     concurrent_journal_input(&journal, work.input, |input| listener.listen(input))?;
-                if work.completion.is_some()
+                if !result.ignored {
+                    if let Some(next) = boundary {
+                        generation = next;
+                        last_trade = None;
+                    }
+                    if !result.transport_ready
+                        || matches!(
+                            result.trades_quality,
+                            Quality::Degraded | Quality::Recovering | Quality::Stale
+                        )
+                    {
+                        if !result.transport_ready {
+                            last_trade = None;
+                            generation = None;
+                        }
+                    } else if let Some(frame) = trade
+                        && result.reason.is_none()
+                        && last_trade.is_none_or(|last| last <= frame)
+                    {
+                        last_trade = Some(frame);
+                    }
+                }
+                if (collect_status && (tick || result.changed))
+                    || work.completion.is_some()
                     || result.request_trade_reconnect
                     || result.request_book_recovery
                     || !result.research_observations.is_empty()
@@ -94,6 +234,9 @@ pub(crate) async fn run(
                         .try_send(Finished {
                             result,
                             completion: work.completion,
+                            generation,
+                            last_trade,
+                            observed_at: at,
                         })
                         .map_err(|_| Error::Capacity)?;
                 }
@@ -109,7 +252,13 @@ pub(crate) async fn run(
     let mut snapshot_at = None::<Instant>;
     let mut session = None;
     let mut known = HashSet::new();
-    let mut physical = HashSet::new();
+    let mut physical = HashMap::new();
+    let mut bindings = Vec::<Binding>::new();
+    let mut views = HashMap::<InstrumentKey, SourceView>::new();
+    let mut status_claimed = false;
+    let mut sequence = 0;
+    let mut refresh = tokio::time::interval(Duration::from_secs(1));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut activations = HashMap::<(InstrumentKey, String), Uuid>::new();
     let mut candidates = Vec::new();
     let outcome=async {
@@ -118,10 +267,12 @@ pub(crate) async fn run(
                 return Err(Error::Integrity);
             }
             let mut command=None;
+            let mut refresh_status=false;
             tokio::select! {
                 _ = tokio::time::sleep_until((snapshot_at.unwrap_or(started_at) + SNAPSHOT_LEASE).into()) => {
                     return Err(Error::Integrity);
                 }
+                _=refresh.tick(),if status_claimed=>{refresh_status=true;}
                 snapshot=async {
                     match &mut snapshots {
                         Snapshots::External(rx) => rx.recv().await.map(|rows| (Instant::now(), rows)),
@@ -139,6 +290,10 @@ pub(crate) async fn run(
                     match next.ok_or(Error::Integrity)? {
                         TransportNotice::Connected { session:id }=>{
                             if session.replace(id).is_some() { return Err(Error::Integrity); }
+                            if let Some(status)=&status {
+                                tokio::time::timeout(Duration::from_secs(2),status.listen(StatusInput::Claim{session:id})).await.map_err(|_|Error::Integrity)?.map_err(|_|Error::Integrity)?;
+                                status_claimed=true;
+                            }
                             command=Some(Input::Connected(id));
                         }
                         TransportNotice::Acknowledged { request,accepted,frame_sequence,received_at,at }=>{
@@ -151,9 +306,9 @@ pub(crate) async fn run(
                                 _=>return Err(Error::Integrity),
                             };
                             if subscribe {
-                                if !physical.insert(request.key.clone()) { return Err(Error::Integrity); }
+                                if physical.insert(request.key.clone(),request.id).is_some() { return Err(Error::Integrity); }
                                 known.insert(request.key.clone());
-                            } else if !physical.remove(&request.key) {
+                            } else if physical.remove(&request.key).is_none() {
                                 return Err(Error::Integrity);
                             }
                             enqueue(&queues,&request.key,FeedInput::SubscriptionBoundary {
@@ -162,7 +317,7 @@ pub(crate) async fn run(
                             },Some(request.clone()))?;
                         }
                         TransportNotice::Data { key,session:id,frame_sequence,received_at,events,at }=>{
-                            if session!=Some(id) || !physical.contains(&key) { return Err(Error::Integrity); }
+                            if session!=Some(id) || !physical.contains_key(&key) { return Err(Error::Integrity); }
                             for event in events {
                                 if event.session_id!=id || event.frame_sequence!=frame_sequence
                                     || event.received_at!=Some(received_at) || InstrumentKey::from(&event)!=key {
@@ -173,7 +328,7 @@ pub(crate) async fn run(
                         }
                         TransportNotice::Tick { session:id,at }=>{
                             if session!=Some(id) { return Err(Error::Integrity); }
-                            for key in &physical {
+                            for key in physical.keys() {
                                 enqueue(&queues,key,FeedInput::Tick {key:key.clone(),session_id:id,at},None)?;
                             }
                         }
@@ -192,7 +347,11 @@ pub(crate) async fn run(
                     }
                 }
                 next=finished.recv()=>{
-                    let Finished {result,completion}=next.ok_or(Error::Integrity)?;
+                    let Finished {result,completion,generation,last_trade,observed_at}=next.ok_or(Error::Integrity)?;
+                    if status_claimed && !result.ignored {
+                        if result.changed { refresh_status=true; }
+                        views.insert(result.key.clone(),SourceView{session_id:result.session_id,transport_ready:result.transport_ready,flow_usable:result.flow_usable,trades_quality:result.trades_quality,named_detectors:result.named_detectors.iter().map(|(name,r)|(name.clone(),(r.profile_configured,r.single_eligible,r.net_eligible))).collect(),generation,last_trade,observed_at});
+                    }
                     if let Some(request)=completion {
                         if result.ignored || result.session_id!=request.session || result.key!=request.key {
                             return Err(Error::Integrity);
@@ -235,14 +394,29 @@ pub(crate) async fn run(
                         }
                     }
                 }
+                bindings=update.bindings;
+                if let Some(status)=&status && status_claimed{
+                    publish_status(status,session.ok_or(Error::Integrity)?,&mut sequence,&bindings,&views,&physical,&activations).await?;
+                    refresh_status=false;
+                }
                 let next=update.candidates;
                 if next!=candidates {
                     notices.try_send(ApplicationNotice::Candidates(next.clone())).map_err(|_|Error::Capacity)?;
                     candidates=next;
                 }
             }
+            if refresh_status && let Some(status)=&status && status_claimed {
+                publish_status(status,session.ok_or(Error::Integrity)?,&mut sequence,&bindings,&views,&physical,&activations).await?;
+            }
         }
     }.await;
+    if status_claimed && let (Some(status), Some(session)) = (&status, session) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            status.listen(StatusInput::Release { session }),
+        )
+        .await;
+    }
     if !candidates.is_empty() {
         let _ = notices.try_send(ApplicationNotice::Candidates(Vec::new()));
     }

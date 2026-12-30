@@ -1,8 +1,9 @@
 use crate::observation::{
     entity::subscription::{
         application::Confirmation,
-        repository::{ConfirmRepository, Repository, SnapshotRepository},
+        repository::{ConfirmRepository, Repository, SnapshotRepository, StatusRepository},
         subscription::Declaration,
+        watermark::{Instrument, StatusInput},
     },
     error::SubscriptionError,
 };
@@ -144,6 +145,7 @@ impl PostgresSubscriptionRepository {
                 .await.map_err(db_error)?;
             client.query("SELECT o.id,o.occurred_at,o.received_at,o.body,b.event_id,b.snapshot,b.prepared_payload,b.first_attempt_at FROM whales.observations o JOIN whales.outbox b ON b.observation_id=o.id WHERE false", &[])
                 .await.map_err(db_error)?;
+            client.query("SELECT venue,session_id,sequence,captured_at,lease_until,rows FROM whales.runtime_watermark WHERE false",&[]).await.map_err(db_error)?;
             Ok(())
         }).await?;
         Ok(Self::new(pool))
@@ -200,6 +202,40 @@ impl Repository for PostgresSubscriptionRepository {
                 "SELECT s.id,s.owner,s.desired_revision,s.applied_revision,r.spec FROM whales.subscriptions s LEFT JOIN whales.subscription_revisions r ON r.id=s.id AND r.revision=s.desired_revision WHERE s.id=$1",
                 &[&id],
             ).await.map_err(db_error)?.map(row_declaration).transpose()
+        }).await
+    }
+
+    async fn instrument_status(
+        &self,
+        declaration: &Declaration,
+    ) -> Result<Vec<Instrument>, SubscriptionError> {
+        if declaration.spec.venue != crate::MarketVenue::Bybit
+            || declaration.applied_revision != Some(declaration.revision)
+            || !declaration.spec.enabled
+        {
+            return Ok(Vec::new());
+        }
+        let revision = i64::try_from(declaration.revision)
+            .map_err(|_| SubscriptionError::Invalid("revision"))?;
+        bounded(async {
+            let client=self.pool.get().await.map_err(|e|SubscriptionError::Unavailable(e.to_string()))?;
+            let rows=client.query(
+                "SELECT item,w.captured_at FROM whales.runtime_watermark w CROSS JOIN LATERAL jsonb_array_elements(w.rows) item JOIN whales.subscriptions s ON s.id=item->>'id' WHERE w.venue='bybit' AND w.lease_until>clock_timestamp() AND s.id=$1 AND s.desired_revision=$2 AND s.applied_revision=$2 AND item->>'revision'=$2::bigint::text",
+                &[&declaration.id,&revision],
+            ).await.map_err(db_error)?;
+            let mut seen=std::collections::HashSet::new();
+            let mut result=Vec::new();
+            for row in rows {
+                let value:Value=row.try_get(0).map_err(row_error)?;
+                let captured:time::OffsetDateTime=row.try_get(1).map_err(row_error)?;
+                let row:Instrument=serde_json::from_value(value).map_err(|e|SubscriptionError::Corrupt(e.to_string()))?;
+                if !row.valid(captured)||row.id!=declaration.id||row.revision!=declaration.revision
+                    || !declaration.spec.symbols.contains(&row.symbol)||!seen.insert(row.symbol.clone()) {
+                    return Err(SubscriptionError::Corrupt("watermark".into()));
+                }
+                result.push(row);
+            }
+            Ok(result)
         }).await
     }
 
@@ -332,6 +368,57 @@ impl ConfirmRepository for PostgresApplicationRepository {
                 .map_err(db_error)?
                 .try_get(0)
                 .map_err(row_error)
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl StatusRepository for PostgresApplicationRepository {
+    async fn apply_status(&self, input: StatusInput) -> Result<bool, SubscriptionError> {
+        bounded(async {
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| SubscriptionError::Unavailable(e.to_string()))?;
+            let row = match input {
+                StatusInput::Claim { session } => {
+                    client
+                        .query_one(
+                            "SELECT whales.claim_bybit_watermark($1)",
+                            &[&session.to_string()],
+                        )
+                        .await
+                }
+                StatusInput::Replace {
+                    session,
+                    sequence,
+                    captured_at,
+                    rows,
+                } => {
+                    let sequence = i64::try_from(sequence)
+                        .map_err(|_| SubscriptionError::Invalid("sequence"))?;
+                    let rows = serde_json::to_value(rows)
+                        .map_err(|e| SubscriptionError::Corrupt(e.to_string()))?;
+                    client
+                        .query_one(
+                            "SELECT whales.replace_bybit_watermark($1,$2,$3,$4)",
+                            &[&session.to_string(), &sequence, &captured_at, &rows],
+                        )
+                        .await
+                }
+                StatusInput::Release { session } => {
+                    client
+                        .query_one(
+                            "SELECT whales.release_bybit_watermark($1)",
+                            &[&session.to_string()],
+                        )
+                        .await
+                }
+            }
+            .map_err(db_error)?;
+            row.try_get(0).map_err(row_error)
         })
         .await
     }

@@ -1,4 +1,8 @@
-use super::{application::Confirmation, subscription::Declaration};
+use super::{
+    application::Confirmation,
+    subscription::Declaration,
+    watermark::{Instrument, StatusInput},
+};
 use crate::observation::error::SubscriptionError;
 use async_trait::async_trait;
 
@@ -16,6 +20,12 @@ pub trait Repository: Send + Sync {
         declaration: &Declaration,
     ) -> Result<bool, SubscriptionError>;
     async fn active(&self) -> Result<Vec<Declaration>, SubscriptionError>;
+    async fn instrument_status(
+        &self,
+        _declaration: &Declaration,
+    ) -> Result<Vec<Instrument>, SubscriptionError> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -42,6 +52,12 @@ impl<R: Repository + ?Sized> Repository for &R {
 
     async fn active(&self) -> Result<Vec<Declaration>, SubscriptionError> {
         (**self).active().await
+    }
+    async fn instrument_status(
+        &self,
+        declaration: &Declaration,
+    ) -> Result<Vec<Instrument>, SubscriptionError> {
+        (**self).instrument_status(declaration).await
     }
 }
 
@@ -70,6 +86,12 @@ impl<R: Repository + ?Sized> Repository for std::sync::Arc<R> {
     async fn active(&self) -> Result<Vec<Declaration>, SubscriptionError> {
         (**self).active().await
     }
+    async fn instrument_status(
+        &self,
+        declaration: &Declaration,
+    ) -> Result<Vec<Instrument>, SubscriptionError> {
+        (**self).instrument_status(declaration).await
+    }
 }
 
 #[async_trait]
@@ -80,4 +102,9 @@ pub trait SnapshotRepository: Send + Sync {
 #[async_trait]
 pub trait ConfirmRepository: Send + Sync {
     async fn confirm(&self, confirmation: Confirmation<'_>) -> Result<bool, SubscriptionError>;
+}
+
+#[async_trait]
+pub trait StatusRepository: Send + Sync {
+    async fn apply_status(&self, input: StatusInput) -> Result<bool, SubscriptionError>;
 }

@@ -4,6 +4,7 @@ pub mod compare_markets;
 pub mod detect_flow;
 pub mod ingest;
 pub mod publish_pending;
+pub mod publish_status;
 pub mod rank_addresses;
 pub mod reconcile_position;
 pub mod reconcile_trades;
