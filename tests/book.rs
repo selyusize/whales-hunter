@@ -642,3 +642,201 @@ async fn bybit_recovers_only_invalid_book_after_confirmed_resubscribe()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn coinbase_recovers_one_book_from_membership_ack() -> Result<(), Box<dyn std::error::Error>>
+{
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+    use tokio::{net::TcpListener, sync::watch, time::timeout};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let dir = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let (stop, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Coinbase,
+        format!("ws://{}", server.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let ready = config.ready.clone();
+    let listener = Arc::new(listener());
+    let task = tokio::spawn(record_with_listener(config, listener.clone()));
+    let mut socket =
+        accept_async(timeout(Duration::from_secs(5), server.accept()).await??.0).await?;
+    socket.next().await.ok_or("нет подписки")??;
+    let ack: Value = serde_json::from_str(include_str!("fixtures/coinbase-ack.json"))?;
+    socket.send(Message::text(ack.to_string())).await?;
+    for symbol in ["BTC-USD", "ETH-USD"] {
+        socket
+            .send(Message::text(
+                include_str!("fixtures/coinbase-match.json").replace("BTC-USD", symbol),
+            ))
+            .await?;
+        socket.send(Message::text(json!({"type":"snapshot","product_id":symbol,"bids":[["99","1"]],"asks":[["101","1"]]}).to_string())).await?;
+    }
+    let state = |symbol: &str| {
+        listener.listen(FeedInput::Tick {
+            key: InstrumentKey {
+                venue: MarketVenue::Coinbase,
+                market: MarketKind::Spot,
+                symbol: symbol.into(),
+            },
+            session_id: Uuid::nil(),
+            at: Instant::now(),
+        })
+    };
+    timeout(Duration::from_secs(3), async {
+        while !(ready.load(Ordering::Acquire)
+            && state("BTC-USD")?.book_usable
+            && state("ETH-USD")?.book_usable)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, whales::Error>(())
+    })
+    .await??;
+    socket.send(Message::text(json!({"type":"l2update","product_id":"ETH-USD","time":"2026-12-30T00:00:00Z","changes":[["buy","103","1"]]}).to_string())).await?;
+    let unsubscribe: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .ok_or("нет отписки")??
+            .to_text()?,
+    )?;
+    assert_eq!(unsubscribe["type"], "unsubscribe");
+    assert_eq!(unsubscribe["product_ids"], json!(["ETH-USD"]));
+    assert_eq!(unsubscribe["channels"], json!(["level2_batch"]));
+    assert!(state("BTC-USD")?.book_usable);
+    assert!(!state("ETH-USD")?.book_usable);
+    let mut partial = ack.clone();
+    for channel in partial["channels"]
+        .as_array_mut()
+        .ok_or("список подписок")?
+    {
+        if channel["name"] == "level2_50" || channel["name"] == "level2_batch" {
+            channel["product_ids"] = json!(["BTC-USD"]);
+        }
+    }
+    socket.send(Message::text(partial.to_string())).await?;
+    let subscribe: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .ok_or("нет подписки")??
+            .to_text()?,
+    )?;
+    assert_eq!(subscribe["type"], "subscribe");
+    assert_eq!(subscribe["product_ids"], json!(["ETH-USD"]));
+    let early =
+        json!({"type":"snapshot","product_id":"ETH-USD","bids":[["98","2"]],"asks":[["101","1"]]});
+    socket.send(Message::text(early.to_string())).await?;
+    socket.send(Message::text(json!({"type":"snapshot","product_id":"BTC-USD","bids":[["99","5"]],"asks":[["101","1"]]}).to_string())).await?;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let btc = state("BTC-USD")?;
+            if btc
+                .book
+                .as_ref()
+                .is_some_and(|book| book.bids.get(&d(99)) == Some(&d(5)))
+            {
+                assert!(btc.book_usable);
+                assert!(!state("ETH-USD")?.book_usable);
+                break Ok::<_, whales::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    socket.send(Message::text(ack.to_string())).await?;
+    socket.send(Message::text(early.to_string())).await?;
+    timeout(Duration::from_secs(3), async {
+        while !state("ETH-USD")?.book_usable {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, whales::Error>(())
+    })
+    .await??;
+    assert!(ready.load(Ordering::Acquire) && state("BTC-USD")?.book_usable);
+    stop.send(true)?;
+    task.await??;
+    let path = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "zst"))
+        .ok_or("нет архива")?;
+    let report = replay(ReplayInput {
+        segments: vec![path],
+    })?;
+    assert!(
+        report
+            .entries
+            .iter()
+            .any(|entry| matches!(entry,ReplayEntry::Gap{reason,..} if reason.contains("ETH-USD")))
+    );
+    assert!(
+        !report
+            .entries
+            .iter()
+            .any(|entry| matches!(entry,ReplayEntry::Gap{reason,..} if reason.contains("BTC-USD")))
+    );
+    Ok(())
+}
+
+#[test]
+fn coinbase_heartbeat_detects_unreconciled_matches_per_symbol()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = listener();
+    let session = Uuid::new_v4();
+    let source = |symbol: &str, seq: u64, data: MarketData| {
+        let FeedInput::Event(mut event) = event(
+            if symbol == "BTC-USD" {
+                "BTCUSDT"
+            } else {
+                "ETHUSDT"
+            },
+            session,
+            seq,
+            data,
+        ) else {
+            unreachable!()
+        };
+        event.venue = MarketVenue::Coinbase;
+        event.provider_id = MarketVenue::Coinbase;
+        event.market = MarketKind::Spot;
+        event.symbol = symbol.into();
+        event.quote = "USD".into();
+        FeedInput::Event(event)
+    };
+    for symbol in ["BTC-USD", "ETH-USD"] {
+        listener.listen(source(symbol, 1, trade()))?;
+        assert!(
+            listener
+                .listen(source(symbol, 2, MarketData::Book(snapshot(1))))?
+                .book_usable
+        );
+    }
+    let one = listener.listen(source(
+        "BTC-USD",
+        3,
+        MarketData::Heartbeat { last_trade_id: 2 },
+    ))?;
+    assert!(one.flow_usable, "один heartbeat может опередить сообщение");
+    let two = listener.listen(source(
+        "BTC-USD",
+        4,
+        MarketData::Heartbeat { last_trade_id: 3 },
+    ))?;
+    assert_eq!(two.trades_quality, Quality::Degraded);
+    assert!(!two.flow_usable && !two.book_usable);
+    let unaffected = listener.listen(source(
+        "ETH-USD",
+        3,
+        MarketData::Heartbeat { last_trade_id: 1 },
+    ))?;
+    assert!(unaffected.flow_usable && unaffected.book_usable);
+    Ok(())
+}

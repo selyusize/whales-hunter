@@ -1,3 +1,4 @@
 pub mod history_storage;
+pub mod recent_trades;
 pub mod replay_source;
 pub mod trade_archive;

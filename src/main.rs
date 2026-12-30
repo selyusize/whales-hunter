@@ -19,6 +19,45 @@ async fn main() -> Result<(), whales::Error> {
         println!("{}", serde_json::to_string(&whales::list_history().await?)?);
         return Ok(());
     }
+    if operation.as_deref() == Some("recent-trades") {
+        use std::io::Write;
+        let mut args = std::env::args().skip(2);
+        let symbol = args
+            .next()
+            .ok_or_else(|| whales::Error::Config("recent-trades SYMBOL".into()))?;
+        if args.next().is_some() {
+            return Err(whales::Error::Config("recent-trades SYMBOL".into()));
+        }
+        let base =
+            std::env::var("WHALES_BYBIT_REST").unwrap_or_else(|_| "https://api.bybit.com".into());
+        let raw = whales::fetch_recent_trades(&base, &symbol).await?;
+        std::io::stdout().lock().write_all(&raw)?;
+        return Ok(());
+    }
+    if operation.as_deref() == Some("reconcile-trades") {
+        let mut args = std::env::args_os().skip(2);
+        let symbol = args.next().and_then(|v| v.into_string().ok());
+        let before = args.next().and_then(|v| v.into_string().ok());
+        let after = args.next().and_then(|v| v.into_string().ok());
+        let recent_json = args.next().map(std::path::PathBuf::from);
+        let (Some(symbol), Some(before_id), Some(after_id), Some(recent_json)) =
+            (symbol, before, after, recent_json)
+        else {
+            return Err(whales::Error::Config(
+                "reconcile-trades SYMBOL BEFORE_ID AFTER_ID RECENT_JSON SEGMENTS...".into(),
+            ));
+        };
+        let report = whales::reconcile_trades(whales::ReconcileInput {
+            symbol,
+            before_id,
+            after_id,
+            recent_json,
+            segments: args.map(std::path::PathBuf::from).collect(),
+        })?;
+        serde_json::to_writer(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
     if operation.as_deref() == Some("replay") {
         let history = std::env::args_os()
             .nth(2)

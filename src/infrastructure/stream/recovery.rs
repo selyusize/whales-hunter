@@ -1,5 +1,5 @@
 use super::feed::{self, Sink};
-use crate::Error;
+use crate::{Error, Venue, infrastructure::coinbase::socket::book_members};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -28,13 +28,30 @@ struct Pending {
     attempts: u32,
 }
 
-#[derive(Default)]
 pub(super) struct Recovery {
+    venue: Venue,
     next_id: u64,
     pending: HashMap<String, Pending>,
 }
 
+fn request_message(venue: Venue, operation: &str, symbol: &str, id: &str) -> Value {
+    match venue {
+        Venue::Coinbase => {
+            json!({"type":operation,"product_ids":[symbol],"channels":["level2_batch"]})
+        }
+        _ => json!({"op":operation,"args":[format!("orderbook.50.{symbol}")],"req_id":id}),
+    }
+}
+
 impl Recovery {
+    pub fn new(venue: Venue) -> Self {
+        Self {
+            venue,
+            next_id: 0,
+            pending: HashMap::new(),
+        }
+    }
+
     pub fn request(
         &mut self,
         symbol: String,
@@ -43,7 +60,18 @@ impl Recovery {
         sink: &Sink,
         session_id: Uuid,
     ) -> Result<(), Error> {
-        if !matches!(symbol.as_str(), "BTCUSDT" | "ETHUSDT") {
+        let allowed = match self.venue {
+            Venue::Bybit => matches!(symbol.as_str(), "BTCUSDT" | "ETHUSDT"),
+            Venue::Coinbase => matches!(symbol.as_str(), "BTC-USD" | "ETH-USD"),
+            _ => false,
+        };
+        if !allowed
+            || (matches!(self.venue, Venue::Coinbase)
+                && self
+                    .pending
+                    .iter()
+                    .any(|(key, p)| key != &symbol && p.stage != Stage::Retry))
+        {
             return Ok(());
         }
         let attempts = if let Some(pending) = self.pending.get_mut(&symbol) {
@@ -62,11 +90,9 @@ impl Recovery {
         };
         self.next_id += 1;
         let id = format!("whales-recover-{symbol}-{}", self.next_id);
-        feed::recovery_started(sink, &symbol, session_id)?;
+        feed::recovery_started(sink, self.venue, &symbol, session_id)?;
         let sent = tx
-            .try_send(
-                json!({"op":"unsubscribe","args":[format!("orderbook.50.{symbol}")],"req_id":id}),
-            )
+            .try_send(request_message(self.venue, "unsubscribe", &symbol, &id))
             .is_ok();
         self.pending.insert(
             symbol,
@@ -92,44 +118,90 @@ impl Recovery {
         sink: &Sink,
         session_id: Uuid,
     ) -> Result<bool, Error> {
-        let Some(id) = value["req_id"]
-            .as_str()
-            .filter(|id| id.starts_with("whales-recover-"))
-        else {
-            return Ok(false);
-        };
-        let Some(symbol) = self
-            .pending
-            .iter()
-            .find(|(_, p)| p.id == id && p.stage != Stage::Retry)
-            .map(|(s, _)| s.clone())
-        else {
-            return Ok(true);
+        let (symbol, accepted) = match self.venue {
+            Venue::Bybit => {
+                let Some(id) = value["req_id"]
+                    .as_str()
+                    .filter(|id| id.starts_with("whales-recover-"))
+                else {
+                    return Ok(false);
+                };
+                let Some((symbol, pending)) = self
+                    .pending
+                    .iter()
+                    .find(|(_, p)| p.id == id && p.stage != Stage::Retry)
+                else {
+                    return Ok(true);
+                };
+                let expected = if pending.stage == Stage::Unsubscribe {
+                    "unsubscribe"
+                } else {
+                    "subscribe"
+                };
+                if value["op"] != expected || at >= pending.deadline {
+                    return Ok(true);
+                }
+                (symbol.clone(), value["success"] == true)
+            }
+            Venue::Coinbase => {
+                if self.pending.is_empty()
+                    || !matches!(value["type"].as_str(), Some("subscriptions" | "error"))
+                {
+                    return Ok(false);
+                }
+                let active = self.pending.iter().find(|(_, p)| p.stage != Stage::Retry);
+                if value["type"] == "error" {
+                    let Some((symbol, pending)) = active else {
+                        return Ok(true);
+                    };
+                    if at >= pending.deadline {
+                        return Ok(true);
+                    }
+                    (symbol.clone(), false)
+                } else {
+                    let Some(books) = book_members(value) else {
+                        return Ok(false);
+                    };
+                    let Some((symbol, pending)) = active else {
+                        // A late partial response may be left in the queue while waiting to retry.
+                        return Ok(["BTC-USD", "ETH-USD"].iter().all(|symbol| {
+                            books.contains(symbol) || self.pending.contains_key(*symbol)
+                        }));
+                    };
+                    let other = if symbol == "BTC-USD" {
+                        "ETH-USD"
+                    } else {
+                        "BTC-USD"
+                    };
+                    if !books.contains(&other) && !self.pending.contains_key(other) {
+                        return Ok(false);
+                    }
+                    if at >= pending.deadline {
+                        return Ok(true);
+                    }
+                    let present = books.contains(&symbol.as_str());
+                    if present != (pending.stage == Stage::Subscribe) {
+                        return Ok(true);
+                    }
+                    (symbol.clone(), true)
+                }
+            }
+            _ => return Ok(false),
         };
         let Some(pending) = self.pending.get_mut(&symbol) else {
             return Ok(true);
         };
-        let expected = match pending.stage {
-            Stage::Unsubscribe => "unsubscribe",
-            Stage::Subscribe => "subscribe",
-            Stage::Retry => return Ok(true),
-        };
-        if value["op"] != expected || at >= pending.deadline {
-            return Ok(true);
-        }
-        if value["success"] != true {
+        if !accepted {
             pending.stage = Stage::Retry;
             pending.deadline = at + backoff(pending.attempts);
-            tracing::warn!(%symbol,operation=expected,"Повторная подписка не подтверждена");
+            tracing::warn!(%symbol,venue=%self.venue,"Повторная подписка не подтверждена");
             return Ok(true);
         }
         if pending.stage == Stage::Unsubscribe {
             self.next_id += 1;
             let id = format!("whales-recover-{symbol}-{}", self.next_id);
             let sent = tx
-                .try_send(
-                    json!({"op":"subscribe","args":[format!("orderbook.50.{symbol}")],"req_id":id}),
-                )
+                .try_send(request_message(self.venue, "subscribe", &symbol, &id))
                 .is_ok();
             *pending = Pending {
                 id,
@@ -144,7 +216,7 @@ impl Recovery {
             };
         } else {
             self.pending.remove(&symbol);
-            feed::resubscribed(sink, &symbol, session_id, at)?;
+            feed::resubscribed(sink, self.venue, &symbol, session_id, at)?;
         }
         Ok(true)
     }
@@ -159,7 +231,7 @@ mod tests {
     fn denied_recovery_is_rate_limited_and_isolated() -> Result<(), Error> {
         let sink: Sink = Arc::new(|_| Ok(None));
         let (tx, mut rx) = mpsc::channel(8);
-        let mut recovery = Recovery::default();
+        let mut recovery = Recovery::new(Venue::Bybit);
         let now = Instant::now();
         let session = Uuid::nil();
         recovery.request("ETHUSDT".into(), now, &tx, &sink, session)?;

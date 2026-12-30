@@ -254,3 +254,14 @@ pub async fn replay_history(mut input: crate::ReplayInput) -> Result<crate::Repl
     })
     .await?
 }
+
+pub fn reconcile_trades(input: crate::ReconcileInput) -> Result<crate::ReconcileReport, Error> {
+    let source = ArchiveReplay(None);
+    let recent = infrastructure::bybit::recent_trades::RecentJson;
+    crate::observation::command::reconcile_trades::handler::Handler::new(&source, &recent)
+        .handle(input)
+}
+
+pub async fn fetch_recent_trades(base: &str, symbol: &str) -> Result<Vec<u8>, Error> {
+    infrastructure::bybit::recent_trades::fetch(base, symbol).await
+}

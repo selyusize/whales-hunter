@@ -53,6 +53,25 @@ impl ReplaySource for ArchiveReplay {
                 }
                 continue;
             }
+            if matches!(frame.venue, Venue::Coinbase)
+                && frame.payload.contains("subscriptions")
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.payload)
+                && let Some(books) = coinbase::socket::book_members(&value)
+                && books.len() < 2
+            {
+                for symbol in ["BTC-USD", "ETH-USD"] {
+                    if !books.contains(&symbol) {
+                        entries.push(SourceEntry::Gap {
+                            venue: Some(frame.venue.into()),
+                            reason: format!(
+                                "Повторная подписка на стакан {symbol}: кадр {}",
+                                frame.sequence
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
             let decode = match frame.venue {
                 Venue::Bybit => bybit::decode::decode,
                 Venue::Binance => binance::decode::decode,

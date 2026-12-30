@@ -112,6 +112,7 @@ pub(crate) struct InstrumentState {
     pub last_book_sequence: Option<u64>,
     pub last_ticker_sequence: Option<u64>,
     pub last_heartbeat_id: Option<u64>,
+    pub last_coinbase_trade_id: Option<u64>,
     pub trades: HashMap<TradeKey, (Trade, Option<OffsetDateTime>)>,
     pub trade_order: VecDeque<TradeKey>,
 }
@@ -136,6 +137,7 @@ impl InstrumentState {
             last_book_sequence: None,
             last_ticker_sequence: None,
             last_heartbeat_id: None,
+            last_coinbase_trade_id: None,
             trades: HashMap::new(),
             trade_order: VecDeque::new(),
         }
@@ -181,6 +183,7 @@ impl InstrumentState {
             self.subscribed_at = None;
             self.last_seen.clear();
             self.book_recovery = false;
+            self.last_coinbase_trade_id = None;
         }
         if matches!(channel, SourceChannel::All | SourceChannel::Book) {
             self.last_seen.remove(&SourceChannel::Book);

@@ -185,6 +185,27 @@ impl Handler {
                                     reason = Some(format!("Конфликт ID сделки {}", trade.id));
                                 }
                             } else {
+                                if event.venue == MarketVenue::Coinbase {
+                                    if let Ok(id) = trade.id.parse::<u64>() {
+                                        if state
+                                            .last_coinbase_trade_id
+                                            .is_some_and(|last| id > last.saturating_add(1))
+                                        {
+                                            state.gap(SourceChannel::Trades);
+                                            reason = Some(format!(
+                                                "Возможный пропуск Coinbase trade_id перед {id}"
+                                            ));
+                                        }
+                                        state.last_coinbase_trade_id = Some(
+                                            state
+                                                .last_coinbase_trade_id
+                                                .map_or(id, |last| last.max(id)),
+                                        );
+                                    } else {
+                                        state.gap(SourceChannel::Trades);
+                                        reason = Some("Некорректный Coinbase trade_id".into());
+                                    }
+                                }
                                 if state.trade_order.len() >= TRADE_CACHE_LIMIT
                                     && let Some(oldest) = state.trade_order.pop_front()
                                 {
@@ -217,6 +238,17 @@ impl Handler {
                                 state.gap(SourceChannel::Trades);
                                 reason = Some("Регресс heartbeat".into());
                             } else {
+                                if event.venue == MarketVenue::Coinbase
+                                    && let (Some(previous), Some(observed)) =
+                                        (state.last_heartbeat_id, state.last_coinbase_trade_id)
+                                    && previous > observed
+                                    && last_trade_id >= previous
+                                {
+                                    state.gap(SourceChannel::Trades);
+                                    reason = Some(format!(
+                                        "Heartbeat Coinbase подтверждает несверенный диапазон после {observed}: {last_trade_id}"
+                                    ));
+                                }
                                 state.last_heartbeat_id = Some(last_trade_id);
                                 state.heartbeat_quality = Quality::Ready;
                             }
@@ -242,7 +274,7 @@ impl Handler {
             state.heartbeat_quality,
         );
         let request_book_recovery = !ignored
-            && key.venue == MarketVenue::Bybit
+            && matches!(key.venue, MarketVenue::Bybit | MarketVenue::Coinbase)
             && state.transport_ready
             && (was_book_ready || is_tick)
             && matches!(

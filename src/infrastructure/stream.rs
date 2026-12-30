@@ -74,7 +74,7 @@ pub(crate) async fn run_with_sink(
         let span = tracing::Span::current();
         let worker = tokio::task::spawn_blocking(move || -> Result<_, Error> {
             let _guard = span.enter();
-            let mut recovery = recovery::Recovery::default();
+            let mut recovery = recovery::Recovery::new(venue);
             while let Some(input) = rx.blocking_recv() {
                 let (frame, at) = match input {
                     Input::Frame(frame, at) => (frame, at),
@@ -89,7 +89,7 @@ pub(crate) async fn run_with_sink(
                 };
                 writer.append(&frame)?;
                 let json = serde_json::from_str::<Value>(&frame.payload);
-                if matches!(venue, Venue::Bybit)
+                if matches!(venue, Venue::Bybit | Venue::Coinbase)
                     && let (Some(sink), Ok(value)) = (&worker_sink, &json)
                     && recovery.response(value, at, &outbound, sink, session_id)?
                 {

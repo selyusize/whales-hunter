@@ -178,11 +178,13 @@ pub(super) fn tick(
     Ok(recoveries)
 }
 
-pub(super) fn recovery_started(sink: &Sink, symbol: &str, session_id: Uuid) -> Result<(), Error> {
-    if let Some(key) = keys(Venue::Bybit)
-        .into_iter()
-        .find(|key| key.symbol == symbol)
-    {
+pub(super) fn recovery_started(
+    sink: &Sink,
+    venue: Venue,
+    symbol: &str,
+    session_id: Uuid,
+) -> Result<(), Error> {
+    if let Some(key) = keys(venue).into_iter().find(|key| key.symbol == symbol) {
         sink(FeedInput::BookRecoveryStarted { key, session_id })?;
     }
     Ok(())
@@ -190,14 +192,12 @@ pub(super) fn recovery_started(sink: &Sink, symbol: &str, session_id: Uuid) -> R
 
 pub(super) fn resubscribed(
     sink: &Sink,
+    venue: Venue,
     symbol: &str,
     session_id: Uuid,
     at: Instant,
 ) -> Result<(), Error> {
-    if let Some(key) = keys(Venue::Bybit)
-        .into_iter()
-        .find(|key| key.symbol == symbol)
-    {
+    if let Some(key) = keys(venue).into_iter().find(|key| key.symbol == symbol) {
         sink(FeedInput::BookResubscribed {
             key,
             session_id,

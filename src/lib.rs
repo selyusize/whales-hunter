@@ -53,3 +53,9 @@ pub use infrastructure::archive::{
     sync::{HistorySync, SyncReport},
 };
 pub use observation::port::history_storage::{HistoryStorage, Metadata, StorageError};
+
+pub use bootstrap::{fetch_recent_trades, reconcile_trades};
+pub use observation::command::reconcile_trades::command::Command as ReconcileInput;
+pub use observation::entity::recent_trade::recent_trade::{
+    RecentTrade, ReconcileReport, ReconcileStatus,
+};

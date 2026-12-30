@@ -2231,6 +2231,7 @@ dependencies = [
  "nix",
  "object_store",
  "rand 0.9.5",
+ "reqwest",
  "rust_decimal",
  "rustls",
  "serde",

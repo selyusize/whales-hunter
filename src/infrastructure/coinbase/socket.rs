@@ -44,3 +44,32 @@ pub(crate) fn protocol() -> Protocol {
         },
     }
 }
+
+pub(crate) fn book_members(value: &Value) -> Option<Vec<&str>> {
+    if value["type"] != "subscriptions" {
+        return None;
+    }
+    let channels = value["channels"].as_array()?;
+    for name in ["matches", "heartbeat"] {
+        let products =
+            channels.iter().find(|row| row["name"] == name)?["product_ids"].as_array()?;
+        if !products.contains(&json!("BTC-USD")) || !products.contains(&json!("ETH-USD")) {
+            return None;
+        }
+    }
+    let mut books = Vec::new();
+    for row in channels {
+        if row["name"] == "level2_batch" || row["name"] == "level2_50" {
+            for product in row["product_ids"].as_array()? {
+                let product = product.as_str()?;
+                if !matches!(product, "BTC-USD" | "ETH-USD") {
+                    return None;
+                }
+                if !books.contains(&product) {
+                    books.push(product);
+                }
+            }
+        }
+    }
+    Some(books)
+}
