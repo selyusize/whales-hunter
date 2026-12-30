@@ -1,6 +1,6 @@
 use crate::observation::{
     entity::{
-        delivery_signal::delivery_signal::{Market, Payload, Signal},
+        delivery_signal::delivery_signal::{Channel, DataQuality, Market, Payload, Signal},
         instrument_key::instrument_key::InstrumentKey,
         market_event::market_event::{MarketKind, MarketVenue},
     },
@@ -147,6 +147,69 @@ impl Spec {
             && self.profile == profile
             && self.symbols.iter().any(|item| item == symbol)
             && self.events.contains(&event)
+    }
+
+    pub(crate) fn delivery_rejection(
+        &self,
+        signal: &Signal,
+        at: time::OffsetDateTime,
+    ) -> Option<&'static str> {
+        if !self.matches_signal(signal) {
+            return Some("declaration_mismatch");
+        }
+        let Some(explanation) = signal.explanation() else {
+            return Some("context_missing");
+        };
+        let (occurred, received, expires) = signal.delivery_times();
+        let Ok(max_age_ms) = i64::try_from(self.max_age_ms) else {
+            return Some("clock");
+        };
+        let max_age = time::Duration::milliseconds(max_age_ms);
+        if received < occurred || at < received {
+            return Some("clock");
+        }
+        if expires - occurred > max_age {
+            return Some("expiry_exceeds_max_age");
+        }
+        if at >= expires || at - occurred > max_age {
+            return Some("stale");
+        }
+        let quality = match signal.payload() {
+            Payload::FlowBurst(data) => data.quality,
+            Payload::LargeTrade(data) => data.quality,
+            Payload::CrossMarket(data) => data.quality,
+            Payload::PositionChange(_) => DataQuality::Complete,
+            Payload::StreamStatus(_) => return None,
+        };
+        let accepted = |quality| {
+            quality == DataQuality::Complete
+                || self.required_quality == RequiredQuality::Degraded
+                    && quality == DataQuality::Degraded
+        };
+        if !accepted(quality) {
+            return Some("quality");
+        }
+        let (venue, market, symbol, _) = signal.target();
+        let source = explanation
+            .source_states
+            .iter()
+            .filter(|source| {
+                source.venue == venue
+                    && source.market == market
+                    && source.symbol == symbol
+                    && matches!(source.channel, Channel::Trades | Channel::All)
+            })
+            .min_by_key(|source| source.channel != Channel::Trades);
+        let valid_source = source.is_some_and(|source| {
+            accepted(source.quality)
+                && source
+                    .last_successful_frame
+                    .is_some_and(|frame| received - frame <= max_age)
+        });
+        if !valid_source {
+            return Some("source_quality");
+        }
+        None
     }
 
     pub fn instrument_keys(&self) -> impl Iterator<Item = InstrumentKey> + '_ {

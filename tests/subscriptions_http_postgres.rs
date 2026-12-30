@@ -84,6 +84,19 @@ async fn real_http_process_restart_preserves_authorized_declaration()
     assert!(config.get_hostaddrs().is_empty());
     assert_eq!(config.get_ports().len(), 1);
     assert_eq!(config.get_user(), Some("whales_app"));
+    let owner = Config::from_str(&std::env::var("WHALES_TEST_PG_DSN")?)?;
+    assert!(matches!(
+        owner.get_user(),
+        Some("test_owner" | "whales_owner")
+    ));
+    assert_eq!(owner.get_dbname(), config.get_dbname());
+    assert_eq!(owner.get_hosts(), config.get_hosts());
+    assert_eq!(owner.get_ports(), config.get_ports());
+    assert!(owner.get_hostaddrs().is_empty());
+    let owner_pool = Pool::builder(Manager::new(owner, NoTls))
+        .max_size(2)
+        .runtime(Runtime::Tokio1)
+        .build()?;
     let pool = Pool::builder(Manager::new(config.clone(), NoTls))
         .max_size(4)
         .runtime(Runtime::Tokio1)
@@ -144,16 +157,33 @@ async fn real_http_process_restart_preserves_authorized_declaration()
         .send()
         .await?;
     assert_eq!(second_declaration.status(), StatusCode::OK);
+    owner_pool.get().await?.execute("UPDATE whales.subscriptions SET applied_revision=1 WHERE id IN ('http-restart','http-restart-second')",&[]).await?;
+    let mut first = first;
+    first["applied_revision"] = json!(1);
+    first["instruments"][0]["state"] = json!("unknown");
+    first["instruments"][0]["reason"] = json!("instrument_state_unavailable");
     let first_signal = historical_signal("http-restart", 10, true, Audience::Operational)?;
     let duplicate = historical_signal("http-restart-second", 10, true, Audience::Operational)?;
     let next = historical_signal("http-restart", 20, true, Audience::Operational)?;
     let pending = historical_signal("http-restart", 30, true, Audience::Operational)?;
     let legacy = historical_signal("http-restart", 40, false, Audience::Operational)?;
     let shadow = historical_signal("http-restart", 50, true, Audience::Shadow)?;
-    for signal in [&first_signal, &duplicate, &next, &pending, &legacy, &shadow] {
+    assert!(history.save_with_outbox(&legacy).await.is_err());
+    for (signal, seconds) in [
+        (&first_signal, 10),
+        (&duplicate, 10),
+        (&next, 20),
+        (&pending, 30),
+        (&shadow, 50),
+    ] {
         history.save_with_outbox(signal).await?;
         if signal.id() != pending.id() {
-            history.prepare(signal.id(), at(100)).await?;
+            assert!(
+                history
+                    .prepare(signal.id(), at(seconds + 1))
+                    .await?
+                    .is_some()
+            );
         }
     }
     let page_url = format!("{base}?symbol=BTCUSDT&limit=1");
@@ -238,7 +268,7 @@ async fn real_http_process_restart_preserves_authorized_declaration()
     assert_eq!(detail["evidence_refs"], json!(["segment/1-2"]));
     assert_eq!(
         detail["observation"]["event"],
-        serde_json::to_value(next.event_at(at(100))?)?
+        serde_json::to_value(next.event_at(at(21))?)?
     );
     for id in [
         pending.observation_id(),
@@ -289,7 +319,7 @@ async fn real_http_process_restart_preserves_authorized_declaration()
     )?;
     history.save_with_outbox(&tied).await?;
     history
-        .prepare(tied.id(), at(100) + time::Duration::nanoseconds(123))
+        .prepare(tied.id(), at(21) + time::Duration::nanoseconds(123))
         .await?;
     let mut expected = vec![next.observation_id(), tied.observation_id()];
     expected.sort_unstable_by(|a, b| b.cmp(a));
@@ -340,7 +370,7 @@ async fn real_http_process_restart_preserves_authorized_declaration()
     let updated: Value = serde_json::from_slice(&updated.bytes().await?)?;
     assert_eq!(updated["desired_revision"], 2);
     assert_eq!(updated["spec"]["enabled"], false);
-    assert_eq!(updated["applied_revision"], Value::Null);
+    assert_eq!(updated["applied_revision"], 1);
     let historical = client.get(&detail_url).bearer_auth(ALICE).send().await?;
     assert_eq!(historical.status(), StatusCode::OK);
     assert_eq!(

@@ -16,20 +16,20 @@ use std::{
 use time::OffsetDateTime;
 use tokio_postgres::{Config, NoTls};
 use whales::delivery::{
-    Audience, Event, JetStreamPublisher, Mode, OPERATIONAL_STREAM, Payload, PostgresRepository,
-    PreparedEvent, PublishCommand, PublishHandler, Repository, RepositoryError, SHADOW_STREAM,
-    SaveCommand, SaveHandler, Signal,
+    Audience, Channel, DataQuality, Event, Explanation, HistoricalSource, JetStreamPublisher,
+    Market, Mode, OPERATIONAL_STREAM, Payload, PostgresRepository, PreparedEvent, PublishCommand,
+    PublishHandler, Repository, RepositoryError, SHADOW_STREAM, SaveCommand, SaveHandler, Signal,
 };
 
 fn at(seconds: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000 + seconds).unwrap()
 }
 
-fn signal() -> Signal {
+fn signal_for_revision(revision: u64) -> Signal {
     let payload: Payload = serde_json::from_value(serde_json::json!({
         "type":"observation.flow_burst.v1",
         "data": {
-            "subscription_id":"recovery-watch", "applied_revision":1, "profile":"flow-1s-v1",
+            "subscription_id":"recovery-watch", "applied_revision":revision, "profile":"flow-1s-v1",
             "baseline_id":"baseline-1", "episode_id":"recovery-episode", "venue":"bybit",
             "market":"linear", "symbol":"BTCUSDT", "window_ms":1000, "taker_side":"Buy",
             "buy_usdt":"20","sell_usdt":"2","net_usdt":"18",
@@ -46,6 +46,22 @@ fn signal() -> Signal {
         at(1),
         payload,
     )
+    .unwrap()
+    .with_explanation(Explanation {
+        calculation_parameters: std::collections::BTreeMap::from([(
+            "window_ms".into(),
+            "1000".into(),
+        )]),
+        source_states: vec![HistoricalSource {
+            venue: whales::MarketVenue::Bybit,
+            market: Market::Linear,
+            symbol: "BTCUSDT".into(),
+            channel: Channel::Trades,
+            quality: DataQuality::Complete,
+            last_successful_frame: Some(at(1)),
+            reason: None,
+        }],
+    })
     .unwrap()
 }
 
@@ -277,6 +293,7 @@ accounts {{
             .get::<_, i64>(0),
         0
     );
+    db.batch_execute(r#"BEGIN; INSERT INTO whales.subscriptions(id,owner,desired_revision) VALUES ('recovery-watch','alice',1); INSERT INTO whales.subscription_revisions(id,revision,spec) VALUES ('recovery-watch',1,'{"enabled":true,"venue":"bybit","market":"linear","symbols":["BTCUSDT"],"profile":"flow-1s-v1","events":["observation.flow_burst.v1"],"required_quality":"complete","max_age_ms":2000}'); UPDATE whales.subscriptions SET applied_revision=1 WHERE id='recovery-watch'; COMMIT;"#).await?;
     // Separate test consumer ownership and credentials; the producer cannot read receipts.
     let password = uuid::Uuid::new_v4().simple().to_string();
     let grant_connect: String = db.query_one(
@@ -338,7 +355,7 @@ accounts {{
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 
     let repository = PostgresRepository::new(app);
-    let signal = signal();
+    let signal = signal_for_revision(1);
     SaveHandler::new(&repository)
         .handle(SaveCommand {
             signal: signal.clone(),
@@ -434,6 +451,31 @@ accounts {{
         db.query_one("SELECT expired FROM control_recovery.effects", &[])
             .await?
             .get::<_, bool>(0)
+    );
+    db.batch_execute("BEGIN; UPDATE whales.subscriptions SET desired_revision=2 WHERE id='recovery-watch'; INSERT INTO whales.subscription_revisions(id,revision,spec) SELECT id,2,spec FROM whales.subscription_revisions WHERE id='recovery-watch' AND revision=1; UPDATE whales.subscriptions SET applied_revision=2 WHERE id='recovery-watch'; COMMIT;").await?;
+    let pending = signal_for_revision(2);
+    restarted.save_with_outbox(&pending).await?;
+    db.batch_execute("BEGIN; UPDATE whales.subscriptions SET desired_revision=3 WHERE id='recovery-watch'; INSERT INTO whales.subscription_revisions(id,revision,spec) SELECT id,3,jsonb_set(spec,'{enabled}','false') FROM whales.subscription_revisions WHERE id='recovery-watch' AND revision=2; COMMIT;").await?;
+    assert_eq!(
+        PublishHandler::new(&restarted, &publisher(&url).await?)
+            .handle(PublishCommand {
+                mode: Mode::Live,
+                limit: 10,
+                now: at(1)
+            })
+            .await?,
+        0
+    );
+    assert_eq!(stream.info().await?.state.messages, 2);
+    assert!(restarted.pending_ids(10).await?.is_empty());
+    assert_eq!(
+        db.query_one(
+            "SELECT suppression_reason FROM whales.outbox WHERE event_id=$1",
+            &[&pending.id()]
+        )
+        .await?
+        .get::<_, String>(0),
+        "subscription_not_current"
     );
     Ok(())
 }

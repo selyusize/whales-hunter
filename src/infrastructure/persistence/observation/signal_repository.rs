@@ -39,6 +39,35 @@ async fn bounded<T>(
         .map_err(|_| RepositoryError::Unavailable("таймаут PostgreSQL".into()))?
 }
 
+async fn current_spec(
+    tx: &tokio_postgres::Transaction<'_>,
+    signal: &Signal,
+) -> Result<Option<Spec>, RepositoryError> {
+    let (id, revision) = signal.subscription_revision();
+    let revision =
+        i64::try_from(revision).map_err(|_| RepositoryError::Rejected("subscription revision"))?;
+    let Some(row) = tx.query_opt(
+        "SELECT r.spec FROM whales.subscriptions s JOIN whales.subscription_revisions r ON r.id=s.id AND r.revision=s.desired_revision WHERE s.id=$1 AND s.desired_revision=$2 AND s.applied_revision=$2 FOR SHARE OF s",
+        &[&id,&revision],
+    ).await.map_err(db_error)? else {
+        return Ok(None);
+    };
+    let json: Value = row.try_get(0).map_err(db_error)?;
+    let spec: Spec =
+        serde_json::from_value(json).map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
+    if spec
+        .clone()
+        .normalized()
+        .map_err(|e| RepositoryError::Corrupt(e.to_string()))?
+        != spec
+    {
+        return Err(RepositoryError::Corrupt(
+            "current declaration not normalized".into(),
+        ));
+    }
+    Ok(Some(spec))
+}
+
 pub(crate) fn canonical_body(snapshot_json: &Value) -> Result<Value, RepositoryError> {
     let mut observation = serde_json::json!({
         "occurred_at": snapshot_json["occurred_at"],
@@ -74,21 +103,9 @@ impl Repository for PostgresRepository {
         bounded(async {
             let mut client = self.pool.get().await.map_err(|e| RepositoryError::Unavailable(e.to_string()))?;
             let tx = client.transaction().await.map_err(db_error)?;
-            if signal.explanation().is_some() {
-                let (subscription_id, revision) = signal.subscription_revision();
-                let revision = i64::try_from(revision).map_err(|_| RepositoryError::Rejected("subscription revision"))?;
-                let row = tx.query_opt(
-                    "SELECT spec FROM whales.subscription_revisions WHERE id=$1 AND revision=$2",
-                    &[&subscription_id, &revision],
-                ).await.map_err(db_error)?.ok_or(RepositoryError::Rejected("historical declaration missing"))?;
-                let json: Value = row.try_get(0).map_err(db_error)?;
-                let spec: Spec = serde_json::from_value(json).map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
-                if spec.clone().normalized().map_err(|e| RepositoryError::Corrupt(e.to_string()))? != spec {
-                    return Err(RepositoryError::Corrupt("historical declaration not normalized".into()));
-                }
-                if !spec.matches_signal(signal) {
-                    return Err(RepositoryError::Rejected("historical declaration mismatch"));
-                }
+            let spec = current_spec(&tx, signal).await?.ok_or(RepositoryError::Rejected("subscription_not_current"))?;
+            if let Some(reason) = spec.delivery_rejection(signal, snapshot.received_at) {
+                return Err(RepositoryError::Rejected(reason));
             }
             tx.execute(
                 "INSERT INTO whales.observations (id, occurred_at, received_at, body) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO NOTHING",
@@ -126,7 +143,7 @@ impl Repository for PostgresRepository {
         bounded(async {
             let client = self.pool.get().await.map_err(|e| RepositoryError::Unavailable(e.to_string()))?;
             client.query(
-                "SELECT event_id FROM whales.outbox WHERE sent_at IS NULL ORDER BY created_at, event_id LIMIT $1",
+                "SELECT event_id FROM whales.outbox WHERE sent_at IS NULL AND suppressed_at IS NULL ORDER BY created_at, event_id LIMIT $1",
                 &[&limit],
             ).await.map_err(db_error)?.into_iter().map(|row| row.try_get(0).map_err(db_error)).collect()
         }).await
@@ -141,7 +158,7 @@ impl Repository for PostgresRepository {
             let mut client = self.pool.get().await.map_err(|e| RepositoryError::Unavailable(e.to_string()))?;
             let tx = client.transaction().await.map_err(db_error)?;
             let row = tx.query_opt(
-                "SELECT observation_id, snapshot, prepared_payload, sent_at IS NOT NULL FROM whales.outbox WHERE event_id=$1 FOR UPDATE",
+                "SELECT observation_id, snapshot, prepared_payload, sent_at IS NOT NULL OR suppressed_at IS NOT NULL FROM whales.outbox WHERE event_id=$1 FOR UPDATE",
                 &[&id],
             ).await.map_err(db_error)?.ok_or(RepositoryError::NotFound)?;
             let sent: bool = row.try_get(3).map_err(db_error)?;
@@ -157,22 +174,36 @@ impl Repository for PostgresRepository {
                 return Err(RepositoryError::Corrupt("ID outbox".into()));
             }
             let frozen: Option<Vec<u8>> = row.try_get(2).map_err(db_error)?;
-            let event = if let Some(bytes) = frozen {
-                let event = Event::decode(&bytes).map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
+            let event = if let Some(bytes) = &frozen {
+                let event = Event::decode(bytes).map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
                 let expected = signal.event_at(event.published_at()).map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
+                if now < event.published_at() { return Err(RepositoryError::Rejected("published_at")); }
                 if event != expected {
                     return Err(RepositoryError::Corrupt("неизменяемый payload outbox".into()));
                 }
                 event
             } else {
-                let event = signal.event_at(now).map_err(|_| RepositoryError::Rejected("published_at"))?;
+                signal.event_at(now).map_err(|_| RepositoryError::Rejected("published_at"))?
+            };
+            let rejection = match current_spec(&tx, &signal).await? {
+                Some(spec) => spec.delivery_rejection(&signal, event.published_at()),
+                None => Some("subscription_not_current"),
+            };
+            if let Some(reason) = rejection {
+                tx.execute(
+                    "UPDATE whales.outbox SET suppressed_at=clock_timestamp(), suppression_reason=$2 WHERE event_id=$1",
+                    &[&id,&reason],
+                ).await.map_err(db_error)?;
+                tx.commit().await.map_err(db_error)?;
+                return Ok(None);
+            }
+            if frozen.is_none() {
                 let bytes = serde_json::to_vec(&event).map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
                 tx.execute(
                     "UPDATE whales.outbox SET first_attempt_at=$2, prepared_payload=$3 WHERE event_id=$1",
                     &[&id, &event.published_at(), &bytes],
                 ).await.map_err(db_error)?;
-                event
-            };
+            }
             tx.commit().await.map_err(db_error)?;
             Ok(Some(PreparedEvent { audience: signal.audience(), event }))
         }).await

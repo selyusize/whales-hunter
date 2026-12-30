@@ -13,6 +13,8 @@ fn at(seconds: i64) -> OffsetDateTime {
 
 fn signal(revision: u64, evidence: &str) -> Signal {
     signal_at(revision, evidence, 0)
+        .with_explanation(context(0))
+        .unwrap()
 }
 
 fn signal_at(revision: u64, evidence: &str, seconds: i64) -> Signal {
@@ -36,6 +38,21 @@ fn signal_at(revision: u64, evidence: &str, seconds: i64) -> Signal {
         payload,
     )
     .unwrap()
+}
+
+fn context(seconds: i64) -> Explanation {
+    Explanation {
+        calculation_parameters: BTreeMap::from([("window_ms".into(), "1000".into())]),
+        source_states: vec![HistoricalSource {
+            venue: whales::MarketVenue::Bybit,
+            market: Market::Linear,
+            symbol: "BTCUSDT".into(),
+            channel: Channel::Trades,
+            quality: DataQuality::Complete,
+            last_successful_frame: Some(at(seconds + 1)),
+            reason: None,
+        }],
+    }
 }
 
 #[tokio::test]
@@ -66,9 +83,22 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
         .runtime(Runtime::Tokio1)
         .build()?;
     let client = pool.get().await?;
-    client
-        .batch_execute(include_str!("../migrations/001_observations.sql"))
-        .await?;
+    let spec = serde_json::json!({"enabled":true,"venue":"bybit","market":"linear","symbols":["BTCUSDT"],"profile":"flow-1s-v1","events":["observation.flow_burst.v1"],"required_quality":"complete","max_age_ms":2000});
+    let mut setup = pool.get().await?;
+    let tx = setup.transaction().await?;
+    tx.execute("INSERT INTO whales.subscriptions(id,owner,desired_revision) VALUES ('risk-watch','alice',1)",&[]).await?;
+    tx.execute(
+        "INSERT INTO whales.subscription_revisions(id,revision,spec) VALUES ('risk-watch',1,$1)",
+        &[&spec],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE whales.subscriptions SET applied_revision=1 WHERE id='risk-watch'",
+        &[],
+    )
+    .await?;
+    tx.commit().await?;
+    drop(setup);
     client.batch_execute("CREATE FUNCTION whales.test_reject_outbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected rollback'; END; $$; CREATE TRIGGER test_rollback BEFORE INSERT ON whales.outbox FOR EACH ROW EXECUTE FUNCTION whales.test_reject_outbox()").await?;
     let app_pool = Pool::builder(Manager::new(app_config, NoTls))
         .max_size(4)
@@ -113,10 +143,7 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
     );
     a?;
     b?;
-    save.handle(SaveCommand {
-        signal: signal(2, "segment/830-1060"),
-    })
-    .await?;
+
     assert_eq!(
         client
             .query_one("SELECT count(*) FROM whales.observations", &[])
@@ -124,9 +151,9 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
             .get::<_, i64>(0),
         1
     );
-    assert_eq!(repository.pending_ids(10).await?.len(), 2);
+    assert_eq!(repository.pending_ids(10).await?.len(), 1);
     assert!(matches!(
-        repository.save_with_outbox(&signal(3, "conflicting")).await,
+        repository.save_with_outbox(&signal(1, "conflicting")).await,
         Err(RepositoryError::Conflict)
     ));
     assert!(repository.mark_sent(first.id()).await.is_err());
@@ -153,55 +180,13 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
     restarted.mark_sent(first.id()).await?;
     restarted.mark_sent(first.id()).await?;
     assert!(restarted.prepare(first.id(), at(3601)).await?.is_none());
-    assert_eq!(restarted.pending_ids(10).await?.len(), 1);
-    let spec = serde_json::json!({
-        "enabled":true,"venue":"bybit","market":"linear","symbols":["BTCUSDT"],
-        "profile":"flow-1s-v1","events":["observation.flow_burst.v1"],
-        "required_quality":"complete","max_age_ms":2000
-    });
-    let context = Explanation {
-        calculation_parameters: BTreeMap::from([("window_ms".into(), "1000".into())]),
-        source_states: vec![HistoricalSource {
-            venue: whales::MarketVenue::Bybit,
-            market: Market::Linear,
-            symbol: "BTCUSDT".into(),
-            channel: Channel::Trades,
-            quality: DataQuality::Complete,
-            last_successful_frame: Some(at(11)),
-            reason: None,
-        }],
-    };
-    let contextual = signal_at(1, "segment/10-20", 10).with_explanation(context.clone())?;
+    assert_eq!(restarted.pending_ids(10).await?.len(), 0);
+    let contextual = signal_at(1, "segment/10-20", 10).with_explanation(context(10))?;
     assert!(matches!(
-        repository.save_with_outbox(&contextual).await,
-        Err(RepositoryError::Rejected(_))
-    ));
-    assert_eq!(
-        client
-            .query_one(
-                "SELECT count(*) FROM whales.observations WHERE id=$1",
-                &[&contextual.observation_id()]
-            )
-            .await?
-            .get::<_, i64>(0),
-        0
-    );
-    let mut transaction_client = pool.get().await?;
-    let tx = transaction_client.transaction().await?;
-    tx.execute("INSERT INTO whales.subscriptions (id,owner,desired_revision) VALUES ('risk-watch','alice',1)", &[]).await?;
-    tx.execute(
-        "INSERT INTO whales.subscription_revisions (id,revision,spec) VALUES ('risk-watch',1,$1)",
-        &[&spec],
-    )
-    .await?;
-    tx.commit().await?;
-    drop(transaction_client);
-    let mut legacy_context = context.clone();
-    legacy_context.source_states[0].last_successful_frame = Some(at(1));
-    let retroactive = first.clone().with_explanation(legacy_context)?;
-    assert!(matches!(
-        repository.save_with_outbox(&retroactive).await,
-        Err(RepositoryError::Conflict)
+        repository
+            .save_with_outbox(&signal_at(1, "segment/10-20", 10))
+            .await,
+        Err(RepositoryError::Rejected("context_missing"))
     ));
     client.batch_execute("CREATE FUNCTION whales.test_reject_outbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected rollback'; END; $$; CREATE TRIGGER test_rollback BEFORE INSERT ON whales.outbox FOR EACH ROW EXECUTE FUNCTION whales.test_reject_outbox()").await?;
     assert!(repository.save_with_outbox(&contextual).await.is_err());
@@ -218,6 +203,8 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
     client.batch_execute("DROP TRIGGER test_rollback ON whales.outbox; DROP FUNCTION whales.test_reject_outbox()").await?;
     repository.save_with_outbox(&contextual).await?;
     repository.save_with_outbox(&contextual).await?;
+    let prepared = repository.prepare(contextual.id(), at(11)).await?.unwrap();
+    assert_eq!(prepared.event, contextual.event_at(at(11))?);
     let app = app_pool.get().await?;
     assert!(
         app.execute(
@@ -227,15 +214,14 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
         .await
         .is_err()
     );
-    drop(app);
-    let row = client.query_one("SELECT o.body, b.snapshot FROM whales.observations o JOIN whales.outbox b ON b.observation_id=o.id WHERE b.event_id=$1", &[&contextual.id()]).await?;
+    let row=client.query_one("SELECT o.body,b.snapshot FROM whales.observations o JOIN whales.outbox b ON b.observation_id=o.id WHERE b.event_id=$1",&[&contextual.id()]).await?;
     let body: serde_json::Value = row.get(0);
     let snapshot: serde_json::Value = row.get(1);
-    assert_eq!(body["explanation"], serde_json::to_value(&context)?);
+    assert_eq!(body["explanation"], serde_json::to_value(context(10))?);
     assert_eq!(snapshot["explanation"], body["explanation"]);
     assert_eq!(body["payload"]["data"]["evidence_ref"], "segment/10-20");
     assert!(body["payload"]["data"].get("subscription_id").is_none());
-    let mut changed = context.clone();
+    let mut changed = context(10);
     changed
         .calculation_parameters
         .insert("window_ms".into(), "2000".into());
@@ -244,39 +230,55 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
         repository.save_with_outbox(&conflict).await,
         Err(RepositoryError::Conflict)
     ));
-    let missing_revision = signal_at(2, "segment/10-20", 10).with_explanation(context.clone())?;
+    let second = signal_at(2, "segment/10-20", 10).with_explanation(context(10))?;
     assert!(matches!(
-        repository.save_with_outbox(&missing_revision).await,
+        repository.save_with_outbox(&second).await,
         Err(RepositoryError::Rejected(_))
     ));
-    let mut changed_spec = spec.clone();
-    changed_spec["profile"] = serde_json::json!("flow-2s-v1");
-    let mut transaction_client = pool.get().await?;
-    let tx = transaction_client.transaction().await?;
+    let mut setup = pool.get().await?;
+    let tx = setup.transaction().await?;
     tx.execute(
         "UPDATE whales.subscriptions SET desired_revision=2 WHERE id='risk-watch'",
         &[],
     )
     .await?;
     tx.execute(
-        "INSERT INTO whales.subscription_revisions (id,revision,spec) VALUES ('risk-watch',2,$1)",
-        &[&changed_spec],
+        "INSERT INTO whales.subscription_revisions(id,revision,spec) VALUES ('risk-watch',2,$1)",
+        &[&spec],
     )
     .await?;
     tx.commit().await?;
-    drop(transaction_client);
     assert!(matches!(
-        repository.save_with_outbox(&missing_revision).await,
+        repository.save_with_outbox(&second).await,
         Err(RepositoryError::Rejected(_))
     ));
-    repository.save_with_outbox(&contextual).await?;
+    assert!(restarted.prepare(contextual.id(), at(11)).await?.is_none());
+    client
+        .execute(
+            "UPDATE whales.subscriptions SET applied_revision=2 WHERE id='risk-watch'",
+            &[],
+        )
+        .await?;
+    repository.save_with_outbox(&second).await?;
+    assert_eq!(second.observation_id(), contextual.observation_id());
+    assert_ne!(second.id(), contextual.id());
     assert_eq!(
-        restarted
-            .prepare(contextual.id(), at(12))
+        client
+            .query_one(
+                "SELECT count(*) FROM whales.observations WHERE id=$1",
+                &[&second.observation_id()]
+            )
+            .await?
+            .get::<_, i64>(0),
+        1
+    );
+    assert_eq!(
+        repository
+            .prepare(second.id(), at(11))
             .await?
             .unwrap()
             .event,
-        contextual.event_at(at(12))?
+        second.event_at(at(11))?
     );
     Ok(())
 }

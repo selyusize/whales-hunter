@@ -711,6 +711,14 @@ impl Signal {
         (common.subscription_id, common.applied_revision)
     }
 
+    pub(crate) fn delivery_times(&self) -> (OffsetDateTime, OffsetDateTime, OffsetDateTime) {
+        (
+            self.occurred_at,
+            self.received_at,
+            self.payload.common().expires_at,
+        )
+    }
+
     pub(crate) fn target(&self) -> (MarketVenue, Market, &str, &str) {
         let common = self.payload.common();
         (common.venue, common.market, common.symbol, common.profile)
