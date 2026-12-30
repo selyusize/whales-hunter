@@ -1,0 +1,86 @@
+use super::{Protocol, Status};
+use crate::{RecorderConfig, infrastructure::archive::writer::RawFrame};
+use futures_util::{SinkExt, StreamExt};
+use std::{sync::atomic::Ordering, time::Duration};
+use time::OffsetDateTime;
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, sleep_until, timeout},
+};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use uuid::Uuid;
+
+pub(super) async fn receive(
+    config: &mut RecorderConfig,
+    protocol: &Protocol,
+    session_id: Uuid,
+    tx: mpsc::Sender<RawFrame>,
+    mut status: watch::Receiver<Status>,
+) -> (&'static str, u64) {
+    let mut sequence = 0;
+    let result = tokio::select! {
+        _=config.shutdown.changed()=>return ("shutdown",0),
+        result=timeout(Duration::from_secs(10),connect_async(&config.endpoint))=>result,
+    };
+    let Ok(Ok((mut socket, _))) = result else {
+        if let Ok(Err(error)) = result {
+            tracing::warn!(venue=%config.venue,%session_id,%error,"Ошибка подключения");
+        }
+        return ("connect", 0);
+    };
+    for request in &protocol.requests {
+        let send = socket.send(Message::text(request.to_string()));
+        if !matches!(timeout(Duration::from_secs(5), send).await, Ok(Ok(()))) {
+            return ("subscribe", 0);
+        }
+    }
+    let mut deadline = Instant::now() + Duration::from_secs(10);
+    let mut ping = Instant::now() + Duration::from_secs(20);
+    let mut pong_deadline = None;
+    let mut pong = 0;
+    let reason = loop {
+        tokio::select! {
+            biased;
+            _=config.shutdown.changed()=>break "shutdown",
+            changed=status.changed()=>{
+                let state=*status.borrow_and_update();
+                if changed.is_err() || state.rejected {break "protocol";}
+                if state.ack==3 && !config.ready.swap(true,Ordering::AcqRel){
+                    tracing::info!(venue=%config.venue,%session_id,state="ready","Подписки подтверждены");
+                    deadline=Instant::now()+Duration::from_secs(40);
+                }
+                if state.pong>pong {pong=state.pong;pong_deadline=None;}
+            }
+            _=sleep_until(deadline)=>break "timeout",
+            _=sleep_until(pong_deadline.unwrap_or(deadline)), if pong_deadline.is_some()=>break "pong_timeout",
+            _=sleep_until(ping), if protocol.ping.is_some()=>{
+                if let Some(request)=&protocol.ping {
+                    let send=socket.send(Message::text(request.to_string()));
+                    if !matches!(timeout(Duration::from_secs(5),send).await,Ok(Ok(()))){break "ping";}
+                    pong_deadline=Some(Instant::now()+Duration::from_secs(10));
+                    ping=Instant::now()+Duration::from_secs(20);
+                }
+            }
+            item=socket.next()=>{
+                let received_at=OffsetDateTime::now_utc();
+                match item {
+                    Some(Ok(Message::Text(text)))=>{
+                        sequence+=1;
+                        let frame=RawFrame{venue:config.venue,session_id,sequence,received_at,adapter_version:env!("CARGO_PKG_VERSION").into(),payload:text.to_string()};
+                        if tx.try_send(frame).is_err(){break "queue";}
+                        if config.ready.load(Ordering::Acquire){deadline=Instant::now()+Duration::from_secs(40);}
+                    }
+                    Some(Ok(Message::Ping(_)))=>{
+                        if !matches!(timeout(Duration::from_secs(5),socket.flush()).await,Ok(Ok(()))){break "ping";}
+                    }
+                    Some(Ok(Message::Pong(_)))=>{}
+                    _=>break "disconnect",
+                }
+            }
+        }
+    };
+    config.ready.store(false, Ordering::Release);
+    drop(tx);
+    let _ = timeout(Duration::from_secs(2), socket.close(None)).await;
+    (reason, sequence)
+}
