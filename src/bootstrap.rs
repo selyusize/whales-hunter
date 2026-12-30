@@ -69,6 +69,9 @@ pub async fn run() -> Result<(), Error> {
     let (stop, shutdown) = watch::channel(false);
     let mut tasks = JoinSet::new();
     let mut states = Vec::new();
+    let ingest = Arc::new(crate::observation::command::ingest::handler::Handler::default());
+    let listener =
+        Arc::new(crate::listener::observation::receive_frame::handler::Listener::new(ingest));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     for (venue, endpoint) in [
         (Venue::Bybit, settings.bybit),
@@ -83,11 +86,7 @@ pub async fn run() -> Result<(), Error> {
         config.budget = budget;
         config.archive_gate = archive_gate.clone();
         states.push(config.ready.clone());
-        if matches!(venue, Venue::Bybit) {
-            tasks.spawn(infrastructure::bybit::socket::record(config).in_current_span());
-        } else {
-            tasks.spawn(infrastructure::stream::run(config).in_current_span());
-        }
+        tasks.spawn(crate::event_register::record(config, listener.clone()).in_current_span());
     }
     let uploader = history.as_ref().map(|history| {
         let history = history.clone();

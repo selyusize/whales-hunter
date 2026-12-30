@@ -3,6 +3,7 @@ use super::{
     binance, bybit, coinbase, hyperliquid,
 };
 use crate::{Error, RecorderConfig, Venue};
+mod feed;
 mod report;
 mod session;
 use serde_json::Value;
@@ -30,7 +31,14 @@ struct Status {
     rejected: bool,
 }
 
-pub(crate) async fn run(mut config: RecorderConfig) -> Result<(), Error> {
+pub(crate) async fn run(config: RecorderConfig) -> Result<(), Error> {
+    run_with_sink(config, None).await
+}
+
+pub(crate) async fn run_with_sink(
+    mut config: RecorderConfig,
+    sink: Option<feed::Sink>,
+) -> Result<(), Error> {
     let venue = config.venue;
     let protocol = match venue {
         Venue::Bybit => bybit::socket::protocol(),
@@ -48,10 +56,14 @@ pub(crate) async fn run(mut config: RecorderConfig) -> Result<(), Error> {
     );
     while !*config.shutdown.borrow() {
         let session_id = Uuid::new_v4();
+        if let Some(sink) = &sink {
+            feed::begin(sink, venue, session_id)?;
+        }
         tracing::info!(%venue,%session_id,state="connecting","Подключение публичного потока");
         let (tx, mut rx) = mpsc::channel::<RawFrame>(256);
         let (feedback, status) = watch::channel(Status::default());
         let parse = protocol.parse;
+        let worker_sink = sink.clone();
         let span = tracing::Span::current();
         let worker = tokio::task::spawn_blocking(move || -> Result<_, Error> {
             let _guard = span.enter();
@@ -61,7 +73,14 @@ pub(crate) async fn run(mut config: RecorderConfig) -> Result<(), Error> {
                 let event = json.as_ref().map_or(Event::Rejected, parse);
                 match event {
                     Event::Ack(bits) => {
+                        let previous = feedback.borrow().ack;
                         feedback.send_modify(|s| s.ack |= bits);
+                        if previous != 3
+                            && previous | bits == 3
+                            && let Some(sink) = &worker_sink
+                        {
+                            feed::subscribed(sink, venue, session_id)?;
+                        }
                     }
                     Event::Pong => {
                         feedback.send_modify(|s| s.pong += 1);
@@ -72,6 +91,8 @@ pub(crate) async fn run(mut config: RecorderConfig) -> Result<(), Error> {
                     Event::Data(channel, ms) => {
                         if !report.count(&frame, channel, ms, &writer)? {
                             feedback.send_modify(|s| s.rejected = true);
+                        } else if let (Some(sink), Ok(value)) = (&worker_sink, &json) {
+                            feed::ingest(sink, &frame, channel, value)?;
                         }
                     }
                 }
@@ -80,7 +101,11 @@ pub(crate) async fn run(mut config: RecorderConfig) -> Result<(), Error> {
         });
         let (reason, sequence) =
             session::receive(&mut config, &protocol, session_id, tx, status).await;
-        (writer, report) = worker.await??;
+        let finished = worker.await?;
+        if let Some(sink) = &sink {
+            feed::finish(sink, venue, session_id, reason)?;
+        }
+        (writer, report) = finished?;
         let span = tracing::Span::current();
         (writer, report) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
             let _guard = span.enter();

@@ -1,18 +1,28 @@
 mod bootstrap;
 mod cli;
 mod config;
+mod event_register;
 mod infrastructure;
+mod listener;
 mod observation;
 
 pub use bootstrap::{
     audit_history, list_history, replay, replay_csv, replay_history, run, sync_history,
 };
 pub use config::{RecorderConfig, Venue, health_path};
+pub use event_register::record as record_with_listener;
 pub use infrastructure::archive::writer::RawFrame;
 pub use infrastructure::{archive::reader::read_segment, bybit::socket::record};
+pub use listener::observation::receive_frame::handler::Listener as IngestListener;
+pub use observation::command::ingest::{command::IngestResult, handler::Handler as IngestHandler};
 pub use observation::command::replay::command::{ReplayEntry, ReplayInput, ReplayReport};
 pub use observation::command::replay_csv::command::Report as CsvReport;
+pub use observation::entity::book::book::{Book, BookError, BookState};
+pub use observation::entity::instrument::instrument::{
+    FeedInput, InstrumentKey, Quality, SourceChannel,
+};
 pub use observation::entity::market_event::market_event::*;
+pub use observation::entity::ticker::ticker::{TickerState, TimedValue};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -1,0 +1,384 @@
+use rust_decimal::Decimal;
+use std::sync::Arc;
+use time::OffsetDateTime;
+use uuid::Uuid;
+use whales::*;
+
+fn d(value: i64) -> Decimal {
+    Decimal::from(value)
+}
+
+fn book_update(kind: UpdateKind, id: u64, bids: &[(i64, i64)], asks: &[(i64, i64)]) -> BookUpdate {
+    let levels = |rows: &[(i64, i64)]| {
+        rows.iter()
+            .map(|(price, qty)| Level {
+                price: d(*price),
+                qty: d(*qty),
+            })
+            .collect()
+    };
+    BookUpdate {
+        update_kind: kind,
+        update_id: Some(id),
+        bids: levels(bids),
+        asks: levels(asks),
+        engine_time_ms: None,
+    }
+}
+
+fn snapshot(id: u64) -> BookUpdate {
+    book_update(
+        UpdateKind::Snapshot,
+        id,
+        &[(99, 10), (98, 5)],
+        &[(101, 9), (102, 7)],
+    )
+}
+
+fn delta(id: u64) -> BookUpdate {
+    book_update(UpdateKind::Delta, id, &[(99, 13), (98, 0)], &[(101, 7)])
+}
+
+fn event(symbol: &str, session_id: Uuid, sequence: u64, data: MarketData) -> FeedInput {
+    FeedInput::Event(Box::new(MarketEvent {
+        venue: MarketVenue::Bybit,
+        provider_id: MarketVenue::Bybit,
+        market: MarketKind::LinearPerpetual,
+        symbol: symbol.into(),
+        base: symbol[..3].into(),
+        quote: "USDT".into(),
+        session_id,
+        frame_sequence: sequence,
+        event_index: 0,
+        adapter_version: "test".into(),
+        received_at: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(sequence as i64)),
+        exchange_at: None,
+        exchange_time_ms: Some(sequence as i64 * 1000),
+        exchange_sequence: Some(sequence),
+        data,
+    }))
+}
+
+fn listener() -> IngestListener {
+    IngestListener::new(Arc::new(IngestHandler::default()))
+}
+
+fn key(symbol: &str) -> InstrumentKey {
+    InstrumentKey {
+        venue: MarketVenue::Bybit,
+        market: MarketKind::LinearPerpetual,
+        symbol: symbol.into(),
+    }
+}
+
+fn trade() -> MarketData {
+    MarketData::Trade(Trade {
+        execution: Execution::Individual,
+        id: "1".into(),
+        side: Side::Buy,
+        price: d(100),
+        qty: d(1),
+        executed_at_ms: 1000,
+        block_trade: Some(false),
+    })
+}
+
+#[test]
+fn delta_before_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    let mut book = Book::default();
+    assert_eq!(book.apply(delta(2)), Err(BookError::MissingSnapshot));
+    assert!(book.state().is_none());
+    let state = book.apply(snapshot(3))?;
+    assert_eq!(state.bids.get(&d(99)), Some(&d(10)));
+    Ok(())
+}
+
+#[test]
+fn zero_deletes_level() -> Result<(), Box<dyn std::error::Error>> {
+    let mut book = Book::default();
+    book.apply(snapshot(1))?;
+    let state = book.apply(delta(2))?;
+    assert_eq!(state.bids.get(&d(98)), None);
+    assert_eq!(state.bids.get(&d(99)), Some(&d(13)));
+    assert_eq!(state.asks.get(&d(101)), Some(&d(7)));
+    assert_eq!(state.asks.get(&d(102)), Some(&d(7)));
+    Ok(())
+}
+
+#[test]
+fn restart_resets_book() -> Result<(), Box<dyn std::error::Error>> {
+    let mut book = Book::default();
+    book.apply(snapshot(10))?;
+    let state = book.apply(book_update(
+        UpdateKind::Snapshot,
+        1,
+        &[(100, 1)],
+        &[(102, 2)],
+    ))?;
+    assert_eq!(state.bids.len(), 1);
+    assert_eq!(state.asks.len(), 1);
+    assert_eq!(state.bids.get(&d(99)), None);
+    assert_eq!(state.update_id, Some(1));
+    Ok(())
+}
+
+#[test]
+fn old_session_is_ignored() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = listener();
+    let first = Uuid::new_v4();
+    let next = Uuid::new_v4();
+    listener.listen(event("BTCUSDT", first, 1, MarketData::Book(snapshot(1))))?;
+    listener.listen(event("BTCUSDT", next, 1, MarketData::Book(snapshot(1))))?;
+    let old = listener.listen(event("BTCUSDT", first, 2, MarketData::Book(delta(2))))?;
+    assert!(old.ignored);
+    assert_eq!(old.session_id, next);
+    assert_eq!(old.book.ok_or("нет книги")?.bids.get(&d(99)), Some(&d(10)));
+    Ok(())
+}
+
+#[test]
+fn gap_suppresses_signals() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = listener();
+    let session = Uuid::new_v4();
+    listener.listen(event("BTCUSDT", session, 1, trade()))?;
+    let ready = listener.listen(event("BTCUSDT", session, 2, MarketData::Book(snapshot(1))))?;
+    assert!(ready.flow_usable && ready.book_usable);
+    listener.listen(FeedInput::Gap {
+        key: key("BTCUSDT"),
+        session_id: session,
+        channel: SourceChannel::All,
+    })?;
+    let next = listener.listen(event("BTCUSDT", session, 3, MarketData::Book(delta(2))))?;
+    assert!(!next.book_usable && !next.flow_usable);
+    assert!(next.book.is_none());
+    let snapshot = listener.listen(event("BTCUSDT", session, 4, MarketData::Book(snapshot(3))))?;
+    assert!(snapshot.book.is_some());
+    assert!(!snapshot.flow_usable && !snapshot.book_usable);
+    Ok(())
+}
+
+#[test]
+fn ticker_preserves_missing_fields() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = listener();
+    let session = Uuid::new_v4();
+    listener.listen(event(
+        "BTCUSDT",
+        session,
+        1,
+        MarketData::Ticker(TickerUpdate {
+            update_kind: UpdateKind::Snapshot,
+            mark_price: Some(d(100)),
+            index_price: Some(d(99)),
+            funding_rate: None,
+            open_interest: Some(d(1000)),
+            single_open_interest: None,
+        }),
+    ))?;
+    let result = listener.listen(event(
+        "BTCUSDT",
+        session,
+        2,
+        MarketData::Ticker(TickerUpdate {
+            update_kind: UpdateKind::Delta,
+            mark_price: Some(d(101)),
+            index_price: None,
+            funding_rate: None,
+            open_interest: None,
+            single_open_interest: None,
+        }),
+    ))?;
+    let ticker = result.ticker.ok_or("нет тикера")?;
+    let index = ticker.index_price.ok_or("нет сохранённого index price")?;
+    assert_eq!(index.value, d(99));
+    assert_eq!(index.exchange_time_ms, Some(1000));
+    let mark = ticker.mark_price.ok_or("нет цены")?;
+    assert_eq!(mark.value, d(101));
+    assert_eq!(mark.exchange_time_ms, Some(2000));
+    assert_eq!(ticker.open_interest.ok_or("нет OI")?.value, d(1000));
+    Ok(())
+}
+
+#[test]
+fn eth_gap_does_not_invalidate_btc() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = listener();
+    let session = Uuid::new_v4();
+    for symbol in ["BTCUSDT", "ETHUSDT"] {
+        listener.listen(event(symbol, session, 1, trade()))?;
+        assert!(
+            listener
+                .listen(event(symbol, session, 2, MarketData::Book(snapshot(1))))?
+                .book_usable
+        );
+    }
+    let eth = listener.listen(FeedInput::Gap {
+        key: key("ETHUSDT"),
+        session_id: session,
+        channel: SourceChannel::Book,
+    })?;
+    assert!(eth.flow_usable && !eth.book_usable);
+    let btc = listener.listen(event("BTCUSDT", session, 3, MarketData::Book(delta(2))))?;
+    assert!(btc.flow_usable && btc.book_usable);
+    assert_eq!(btc.book.ok_or("нет книги")?.bids.get(&d(99)), Some(&d(13)));
+    let eth = listener.listen(event("ETHUSDT", session, 3, MarketData::Book(delta(2))))?;
+    assert!(eth.flow_usable && !eth.book_usable);
+    let eth = listener.listen(event("ETHUSDT", session, 4, MarketData::Book(snapshot(3))))?;
+    assert!(eth.book_usable);
+    Ok(())
+}
+
+#[test]
+fn crossed_or_conflicting_book_requires_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    let mut book = Book::default();
+    book.apply(snapshot(10))?;
+    let first = book.apply(delta(11))?;
+    assert_eq!(book.apply(delta(11))?, first);
+    assert_eq!(
+        book.apply(book_update(UpdateKind::Delta, 11, &[(99, 14)], &[])),
+        Err(BookError::ConflictingUpdate)
+    );
+    assert!(book.state().is_none());
+    assert_eq!(book.apply(delta(12)), Err(BookError::MissingSnapshot));
+    book.apply(snapshot(13))?;
+    assert_eq!(
+        book.apply(book_update(UpdateKind::Delta, 14, &[(103, 1)], &[])),
+        Err(BookError::CrossedBook)
+    );
+    assert!(book.state().is_none());
+    book.apply(snapshot(15))?;
+    assert_eq!(book.apply(delta(14)), Err(BookError::RegressedVersion));
+    Ok(())
+}
+
+#[test]
+fn explicit_session_requires_subscription_confirmation() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = listener();
+    let session = Uuid::new_v4();
+    listener.listen(FeedInput::Begin {
+        key: key("BTCUSDT"),
+        session_id: session,
+    })?;
+    listener.listen(event("BTCUSDT", session, 1, trade()))?;
+    let before = listener.listen(event("BTCUSDT", session, 2, MarketData::Book(snapshot(1))))?;
+    assert!(before.book.is_some());
+    assert!(!before.transport_ready && !before.flow_usable && !before.book_usable);
+    let ready = listener.listen(FeedInput::Subscribed {
+        key: key("BTCUSDT"),
+        session_id: session,
+    })?;
+    assert!(ready.transport_ready && ready.flow_usable && ready.book_usable);
+    Ok(())
+}
+
+#[test]
+fn conflicting_trade_invalidates_flow_until_reconnect() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = listener();
+    let session = Uuid::new_v4();
+    listener.listen(event("BTCUSDT", session, 1, trade()))?;
+    listener.listen(event("BTCUSDT", session, 2, MarketData::Book(snapshot(1))))?;
+    let duplicate = listener.listen(event("BTCUSDT", session, 3, trade()))?;
+    assert!(duplicate.ignored && duplicate.flow_usable);
+    let MarketData::Trade(mut conflicting) = trade() else {
+        return Err("нет сделки".into());
+    };
+    conflicting.price = d(101);
+    let degraded = listener.listen(event("BTCUSDT", session, 4, MarketData::Trade(conflicting)))?;
+    assert!(!degraded.flow_usable && !degraded.book_usable);
+    assert_eq!(degraded.book_quality, Quality::Ready);
+    let new_session = Uuid::new_v4();
+    let MarketData::Trade(mut fresh) = trade() else {
+        return Err("нет сделки".into());
+    };
+    fresh.id = "2".into();
+    let fresh = listener.listen(event("BTCUSDT", new_session, 1, MarketData::Trade(fresh)))?;
+    assert!(fresh.flow_usable && !fresh.book_usable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconnect_requires_fresh_snapshot_on_recorded_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::{sync::atomic::Ordering, time::Duration};
+    use tokio::{net::TcpListener, sync::watch, time::timeout};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let dir = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let (stop, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Bybit,
+        format!("ws://{}", server.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let ready = config.ready.clone();
+    let listener = Arc::new(listener());
+    let task = tokio::spawn(record_with_listener(config, listener.clone()));
+    let mut first =
+        accept_async(timeout(Duration::from_secs(5), server.accept()).await??.0).await?;
+    first.next().await.ok_or("нет подписки")??;
+    let ack = r#"{"op":"subscribe","success":true,"req_id":"1"}"#;
+    first.send(Message::text(ack)).await?;
+    first
+        .send(Message::text(include_str!("fixtures/bybit-trade.json")))
+        .await?;
+    first
+        .send(Message::text(include_str!("fixtures/book.json")))
+        .await?;
+    timeout(Duration::from_secs(3), async {
+        while !ready.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    first.close(None).await?;
+
+    let mut second =
+        accept_async(timeout(Duration::from_secs(5), server.accept()).await??.0).await?;
+    second.next().await.ok_or("нет повторной подписки")??;
+    let path = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "zst"))
+        .ok_or("нет закрытого сегмента")?;
+    let old = read_segment(&path)?.first().ok_or("нет кадра")?.session_id;
+    second.send(Message::text(ack)).await?;
+    let mut new_trade: Value = serde_json::from_str(include_str!("fixtures/bybit-trade.json"))?;
+    new_trade["data"][0]["i"] = json!("new-trade");
+    second.send(Message::text(new_trade.to_string())).await?;
+    let mut book: Value = serde_json::from_str(include_str!("fixtures/book.json"))?;
+    book["type"] = json!("delta");
+    book["data"]["u"] = json!(2);
+    book["data"]["seq"] = json!(13);
+    second.send(Message::text(book.to_string())).await?;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let state = listener.listen(event("BTCUSDT", old, 999, MarketData::Book(delta(99))))?;
+            if state.ignored && state.transport_ready && state.book_quality == Quality::Recovering {
+                assert!(state.flow_usable && !state.book_usable && state.book.is_none());
+                break Ok::<_, whales::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    book["type"] = json!("snapshot");
+    book["data"]["u"] = json!(3);
+    book["data"]["seq"] = json!(14);
+    second.send(Message::text(book.to_string())).await?;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let state =
+                listener.listen(event("BTCUSDT", old, 1000, MarketData::Book(delta(100))))?;
+            if state.ignored && state.book_usable {
+                break Ok::<_, whales::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    stop.send(true)?;
+    task.await??;
+    Ok(())
+}

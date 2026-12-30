@@ -29,7 +29,7 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
             1,
             vec![
                 r#"{"op":"subscribe","success":true,"req_id":"1"}"#,
-                r#"{"topic":"publicTrade.BTCUSDT","ts":1700000000000,"data":[]}"#,
+                include_str!("fixtures/bybit-trade.json"),
                 include_str!("fixtures/book.json"),
                 include_str!("fixtures/ticker.json"),
                 include_str!("fixtures/liquidation.json"),
@@ -40,7 +40,7 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
             1,
             vec![
                 r#"{"id":1,"result":null}"#,
-                r#"{"e":"aggTrade","s":"BTCUSDT","E":1700000000000,"a":4,"p":"100","q":"0.02","m":false}"#,
+                include_str!("fixtures/binance-aggregate.json"),
             ],
         ),
         (
@@ -48,7 +48,7 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
             1,
             vec![
                 include_str!("fixtures/coinbase-ack.json"),
-                r#"{"type":"match","product_id":"BTC-USD","time":"2026-12-30T00:00:00Z"}"#,
+                include_str!("fixtures/coinbase-match.json"),
                 r#"{"type":"snapshot","product_id":"ETH-USD","bids":[],"asks":[]}"#,
                 r#"{"type":"heartbeat","product_id":"ETH-USD","time":"2026-12-30T00:00:00Z"}"#,
             ],
@@ -59,7 +59,7 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
             vec![
                 include_str!("fixtures/hyperliquid-ack.json"),
                 r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"trades","coin":"ETH"}}}"#,
-                r#"{"channel":"trades","data":[{"coin":"BTC","time":1700000000000,"tid":1,"px":"100","sz":"0.02"}]}"#,
+                include_str!("fixtures/hyperliquid-trades.json"),
             ],
         ),
     ] {
@@ -168,5 +168,21 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
             .iter()
             .all(|value| value["fields"]["frames"] == 1 && value["fields"]["gaps"] == 0)
     );
+    let states = logs
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value["fields"]["message"] == "Состояние источника изменилось")
+        .collect::<Vec<_>>();
+    assert!(states.iter().any(|value| {
+        let fields = &value["fields"];
+        fields["venue"] == "Bybit" && fields["symbol"] == "BTCUSDT" && fields["book_usable"] == true
+    }));
+    assert!(states.iter().any(|value| {
+        let fields = &value["fields"];
+        fields["venue"] == "Bybit"
+            && fields["symbol"] == "BTCUSDT"
+            && fields["book"] == "Degraded"
+            && fields["book_usable"] == false
+    }));
     Ok(())
 }
