@@ -127,7 +127,12 @@ impl HistoryStorage for Local {
                         .strip_prefix(&root)
                         .map_err(|_| StorageError::Key)?;
                     let key = format!("{prefix}/{}", relative.display());
-                    if valid_key(&key) && (key.ends_with(".json") || key.ends_with(".zst")) {
+                    if valid_key(&key)
+                        && (key.ends_with(".json")
+                            || key.ends_with(".zst")
+                            || key.ends_with(".gap")
+                            || key.ends_with(".part"))
+                    {
                         keys.push(key);
                     }
                 }

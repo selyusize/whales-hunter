@@ -115,7 +115,9 @@ impl HistoryStorage for Remote {
         self.files.read(key).await
     }
     async fn create(&self, key: &str, bytes: Vec<u8>) -> std::result::Result<bool, StorageError> {
-        if key.ends_with(".json") && self.interrupt.swap(false, Ordering::SeqCst) {
+        if (key.ends_with(".json") || key.ends_with(".gap"))
+            && self.interrupt.swap(false, Ordering::SeqCst)
+        {
             return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
         }
         self.files.create(key, bytes).await
@@ -335,5 +337,214 @@ async fn copies_legacy_archive_with_relative_key_and_leaves_csv_untouched() -> R
     assert_eq!(manifest["version"], 1);
     assert_eq!(manifest["key"], "archives/2026/bybit.zst");
     assert_eq!(fs::read(path.with_extension("json"))?, legacy);
+    Ok(())
+}
+
+#[tokio::test]
+async fn crash_gap_is_listed_synced_and_replayed() -> Result {
+    let source = tempfile::tempdir()?;
+    let live = source.path().join("live");
+    fs::create_dir(&live)?;
+    let session = uuid::Uuid::new_v4();
+    let stem = format!("bybit-{session}-0000000000000042");
+    let part = live.join(format!("{stem}.part"));
+    fs::write(&part, b"interrupted compressed stream")?;
+    let idle = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mut cmd = cli();
+    for venue in ["BYBIT", "BINANCE", "COINBASE", "HYPERLIQUID"] {
+        cmd.env(
+            format!("WHALES_{venue}"),
+            format!("ws://{}", idle.local_addr()?),
+        );
+    }
+    let output = cmd
+        .env("WHALES_LIVE", &live)
+        .env("WHALES_RUN_SECONDS", "0")
+        .env("WHALES_HEALTH_FILE", source.path().join("health"))
+        .output()?;
+    assert!(output.status.success());
+    let path = live.join(format!("{stem}.gap"));
+    let bytes = fs::read(&path)?;
+    assert!(
+        !bytes.is_empty(),
+        "crash gap must carry evidence rather than an empty file"
+    );
+    let manifest: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["venue"], "bybit");
+    assert_eq!(manifest["session_id"], session.to_string());
+    assert_eq!(manifest["first"], 42);
+    assert!(manifest["last"].is_null());
+    let key = format!("live/{stem}.gap");
+    assert_eq!(manifest["key"], key);
+    assert_eq!(manifest["reason"], "unfinished_part");
+    let listed = cli()
+        .env("BYBIT_HISTORY_ROOT", source.path())
+        .arg("history-list")
+        .output()?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&listed.stdout)?,
+        serde_json::json!([key])
+    );
+    let replay = cli()
+        .env("BYBIT_HISTORY_ROOT", source.path())
+        .args(["replay", "--history", &key])
+        .output()?;
+    assert!(replay.status.success());
+    let report: Value = serde_json::from_slice(&replay.stdout)?;
+    assert_eq!(report["entries"][0]["kind"], "gap");
+    assert_eq!(report["entries"][0]["venue"], "bybit");
+    assert!(
+        report["entries"][0]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains(&session.to_string()))
+    );
+    let target = tempfile::tempdir()?;
+    fs::create_dir(target.path().join("live"))?;
+    let local = Local::new(source.path().into());
+    let remote = Remote {
+        files: Local::new(target.path().into()),
+        interrupt: AtomicBool::new(true),
+    };
+    let sync = HistorySync::new(&local, &remote, "mock/gaps");
+    let first = sync.sync_pending().await?;
+    assert_eq!(first.pending.as_slice(), std::slice::from_ref(&key));
+    assert_eq!(first.gaps.as_slice(), std::slice::from_ref(&key));
+    assert!(remote.list().await?.is_empty());
+    let first = sync.sync_pending().await?;
+    assert_eq!(first.uploaded.as_slice(), std::slice::from_ref(&key));
+    assert_eq!(remote.read(&key).await?, Some(bytes.clone()));
+    assert_eq!(remote.list().await?.as_slice(), std::slice::from_ref(&key));
+    let second = sync.sync_pending().await?;
+    assert_eq!(second.matched.as_slice(), std::slice::from_ref(&key));
+    assert_eq!(second.gaps.as_slice(), std::slice::from_ref(&key));
+    let audit = cli()
+        .env("BYBIT_HISTORY_ROOT", source.path())
+        .arg("history-audit")
+        .output()?;
+    assert!(
+        !audit.status.success(),
+        "a copied gap still means history incomplete"
+    );
+    let report: Value = serde_json::from_slice(&audit.stdout)?;
+    assert_eq!(report["gaps"], serde_json::json!([key]));
+    assert_eq!(report["verified"], 1);
+    assert!(second.conflicts.is_empty());
+    assert_eq!(fs::read(part)?, b"interrupted compressed stream");
+    Ok(())
+}
+
+#[test]
+fn audit_rejects_unclassified_last_part_and_empty_history() -> Result {
+    let source = tempfile::tempdir()?;
+    let live = source.path().join("live");
+    fs::create_dir(&live)?;
+    let audit = || {
+        cli()
+            .env("BYBIT_HISTORY_ROOT", source.path())
+            .arg("history-audit")
+            .output()
+    };
+    assert!(!audit()?.status.success());
+    fs::write(live.join("unfinished.part"), b"incomplete")?;
+    let result = audit()?;
+    assert!(!result.status.success());
+    let report: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(
+        report["conflicts"],
+        serde_json::json!(["live/unfinished.part"])
+    );
+    assert!(
+        !live.join("unfinished.gap").exists(),
+        "audit does not write"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sigkill_leaves_auditable_gap_after_recorder_restart() -> Result {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let dir = tempfile::tempdir()?;
+    let live = dir.path().join("live");
+    fs::create_dir(&live)?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let idle = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mut child_cmd = cli();
+    child_cmd.env("WHALES_BYBIT", format!("ws://{}", server.local_addr()?));
+    for venue in ["BINANCE", "COINBASE", "HYPERLIQUID"] {
+        child_cmd.env(
+            format!("WHALES_{venue}"),
+            format!("ws://{}", idle.local_addr()?),
+        );
+    }
+    let mut child = child_cmd
+        .env("WHALES_LIVE", &live)
+        .env("WHALES_HEALTH_FILE", dir.path().join("health"))
+        .env("WHALES_RUN_SECONDS", "10")
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let outcome = timeout(Duration::from_secs(5), async {
+        let mut ws = accept_async(server.accept().await?.0).await?;
+        ws.next().await.ok_or("нет подписки")??;
+        ws.send(Message::text(
+            r#"{"op":"subscribe","success":true,"req_id":"1"}"#,
+        ))
+        .await?;
+        ws.send(Message::text(include_str!("fixtures/bybit-trade.json")))
+            .await?;
+        loop {
+            if let Some(path) = fs::read_dir(&live)?
+                .filter_map(std::result::Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+            {
+                break Ok::<_, Box<dyn std::error::Error>>((path, ws));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    child.kill()?;
+    let killed = child.wait()?;
+    assert!(!killed.success());
+    let (part, _ws) = outcome??;
+    assert!(!part.with_extension("json").exists());
+    let audit = cli()
+        .env("BYBIT_HISTORY_ROOT", dir.path())
+        .arg("history-audit")
+        .output()?;
+    assert!(!audit.status.success());
+    let report: Value = serde_json::from_slice(&audit.stdout)?;
+    let name = part.file_name().and_then(|n| n.to_str()).ok_or("имя")?;
+    assert_eq!(
+        report["conflicts"],
+        serde_json::json!([format!("live/{name}")])
+    );
+    let restarted = child_cmd.env("WHALES_RUN_SECONDS", "0").output()?;
+    assert!(
+        restarted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    let marker = part.with_extension("gap");
+    let bytes = fs::read(&marker)?;
+    let manifest: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(manifest["first"], 1);
+    assert_eq!(manifest["reason"], "unfinished_part");
+    assert_eq!(manifest["venue"], "bybit");
+    assert!(manifest["last"].is_null());
+    assert!(
+        child_cmd
+            .env("WHALES_RUN_SECONDS", "0")
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(marker)?, bytes);
+    assert!(part.is_file());
     Ok(())
 }

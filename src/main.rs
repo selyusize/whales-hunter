@@ -8,9 +8,13 @@ async fn main() -> Result<(), whales::Error> {
             whales::sync_history().await?
         };
         println!("{}", serde_json::to_string(&report)?);
-        if !report.pending.is_empty() || !report.conflicts.is_empty() {
+        if !report.pending.is_empty()
+            || !report.conflicts.is_empty()
+            || (operation.as_deref() == Some("history-audit")
+                && (!report.gaps.is_empty() || (report.verified == 0 && report.matched.is_empty())))
+        {
             return Err(whales::Error::Archive(
-                "Проверены не все копии истории".into(),
+                "История неполна или не все копии проверены".into(),
             ));
         }
         return Ok(());

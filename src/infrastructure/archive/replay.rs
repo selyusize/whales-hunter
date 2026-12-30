@@ -1,5 +1,6 @@
 use super::{
     super::{binance, bybit, coinbase, hyperliquid},
+    gap::{GapManifest, read_marker},
     manifest::{Manifest, manifest_key},
     reader::{VerifiedSegment, decode_segment, read_verified_segment},
 };
@@ -16,6 +17,24 @@ pub struct ArchiveReplay(pub Option<History>);
 
 impl ReplaySource for ArchiveReplay {
     fn read(&self, path: &Path) -> Vec<SourceEntry> {
+        if path.extension().is_some_and(|extension| extension == "gap") {
+            let result = match &self.0 {
+                None => GapManifest::read(path),
+                Some(history) => path.to_str().ok_or(Error::Integrity).and_then(|key| {
+                    tokio::runtime::Handle::current().block_on(history.read_gap(key))
+                }),
+            };
+            return vec![match result {
+                Ok(manifest) => SourceEntry::Gap {
+                    venue: manifest.venue,
+                    reason: manifest.description(),
+                },
+                Err(error) => SourceEntry::Gap {
+                    venue: None,
+                    reason: format!("Аварийный манифест не прочитан: {error}"),
+                },
+            }];
+        }
         let result = match &self.0 {
             None => read_verified_segment(path),
             Some(history) => path
@@ -132,12 +151,36 @@ impl History {
                 .into_iter()
                 .collect::<std::collections::HashSet<_>>();
             for name in &names {
-                if name.ends_with(".zst") && names.contains(&manifest_key(name)?) {
+                if name.ends_with(".gap")
+                    || (name.ends_with(".zst") && names.contains(&manifest_key(name)?))
+                {
                     keys.insert(name.clone());
                 }
             }
         }
         Ok(keys.into_iter().collect())
+    }
+
+    async fn read_gap(&self, key: &str) -> Result<GapManifest, Error> {
+        let mut result = None;
+        for store in self
+            .local
+            .iter()
+            .map(|s| s as &dyn HistoryStorage)
+            .chain(self.remote.iter().map(|s| s as &dyn HistoryStorage))
+        {
+            if let Some(bytes) = read_marker(store, key).await? {
+                let manifest = GapManifest::parse(&bytes, key)?;
+                if result
+                    .as_ref()
+                    .is_some_and(|previous| previous != &manifest)
+                {
+                    return Err(Error::Integrity);
+                }
+                result = Some(manifest);
+            }
+        }
+        result.ok_or(Error::Integrity)
     }
 
     async fn read(&self, key: &str) -> Result<VerifiedSegment, Error> {

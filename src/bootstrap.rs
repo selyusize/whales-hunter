@@ -35,34 +35,7 @@ pub async fn run() -> Result<(), Error> {
     };
     let lock = File::create(dir.join(".recorder.lock"))?;
     lock.try_lock().map_err(|e| Error::Config(e.to_string()))?;
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        // Сбой между публикацией данных и манифеста. Восстанавливаем под блокировкой сборщика.
-        if path.extension().is_some_and(|ext| ext == "zst")
-            && !path.with_extension("json").try_exists()?
-        {
-            let temp = path.with_extension("tmp");
-            if temp.symlink_metadata().is_ok_and(|m| m.is_file())
-                && infrastructure::archive::reader::read_with_manifest(&path, &temp).is_ok()
-            {
-                std::fs::hard_link(&temp, path.with_extension("json"))?;
-                File::open(&dir)?.sync_all()?;
-                std::fs::remove_file(temp)?;
-                tracing::info!(path=%path.display(), "Восстановлен манифест сегмента");
-                continue;
-            }
-        }
-        if path.extension().is_some_and(|ext| {
-            ext == "part" || (ext == "zst" && !path.with_extension("json").exists())
-        }) {
-            tracing::warn!(path=%path.display(),state="gap","Незавершённый сегмент");
-            File::create(path.with_extension("gap"))?.sync_all()?;
-        }
-    }
+    infrastructure::archive::gap::recover(&dir)?;
     let health = config::health_path();
     tokio::fs::write(&health, "connecting").await?;
     let archive_gate = Arc::new(Mutex::new(()));
@@ -532,6 +505,7 @@ async fn upload(history: &History) -> Result<SyncReport, Error> {
         uploaded = report.uploaded.len(),
         matched = report.matched.len(),
         conflicts = report.conflicts.len(),
+        gaps = report.gaps.len(),
         pending = report.pending.len(),
         pending_bytes = report.pending_bytes,
         oldest_pending_seconds = report.oldest_pending_seconds,
@@ -552,8 +526,9 @@ pub async fn audit_history() -> Result<SyncReport, Error> {
         .ok_or_else(|| Error::Config("Недоступен каталог live".into()))?;
     let remote = history
         .remote
-        .ok_or_else(|| Error::Config("Для сверки нужен режим hybrid".into()))?;
-    Ok(infrastructure::archive::sync::audit(&local, &remote).await?)
+        .as_ref()
+        .map(|remote| remote as &dyn crate::HistoryStorage);
+    Ok(infrastructure::archive::sync::audit(&local, remote).await?)
 }
 
 pub async fn list_history() -> Result<Vec<String>, Error> {

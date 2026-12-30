@@ -1,3 +1,4 @@
+pub(crate) mod gap;
 pub(crate) mod local;
 pub(crate) mod manifest;
 pub(crate) mod reader;

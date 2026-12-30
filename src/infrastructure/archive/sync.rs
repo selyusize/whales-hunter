@@ -1,4 +1,5 @@
 use super::{
+    gap::read_marker,
     manifest::{Manifest, manifest_key},
     reader::decode_segment,
 };
@@ -13,6 +14,7 @@ pub struct SyncReport {
     pub matched: Vec<String>,
     pub pending: Vec<String>,
     pub conflicts: Vec<String>,
+    pub gaps: Vec<String>,
     pub verified: usize,
     pub pending_bytes: u64,
     pub oldest_pending_seconds: u64,
@@ -46,7 +48,49 @@ impl<'a> HistorySync<'a> {
     pub async fn sync_pending(&self) -> Result<SyncReport, StorageError> {
         let mut report = SyncReport::default();
         let now = SystemTime::now();
-        for key in segment_keys(self.local.list().await?) {
+        let names = self.local.list().await?;
+        for key in names.iter().filter(|name| name.ends_with(".gap")) {
+            report.gaps.push(key.clone());
+            let result = async {
+                let bytes = read_marker(self.local, key)
+                    .await?
+                    .ok_or(StorageError::Integrity)?;
+                if let Some(remote) = read_marker(self.remote, key).await? {
+                    if remote != bytes {
+                        return Err(StorageError::Integrity);
+                    }
+                    return Ok(false);
+                }
+                let created = self.remote.create(key, bytes.clone()).await?;
+                let remote = read_marker(self.remote, key)
+                    .await?
+                    .ok_or(StorageError::Unavailable)?;
+                if remote != bytes {
+                    return Err(StorageError::Integrity);
+                }
+                Ok(created)
+            }
+            .await;
+            match result {
+                Ok(true) => report.uploaded.push(key.clone()),
+                Ok(false) => report.matched.push(key.clone()),
+                Err(StorageError::Integrity | StorageError::Key) => {
+                    report.conflicts.push(key.clone())
+                }
+                Err(_) => {
+                    if let Some(meta) = self.local.metadata(key).await? {
+                        report.pending_bytes = report.pending_bytes.saturating_add(meta.size);
+                        report.oldest_pending_seconds = report.oldest_pending_seconds.max(
+                            now.duration_since(meta.modified)
+                                .unwrap_or_default()
+                                .as_secs(),
+                        );
+                    }
+                    report.pending.push(key.clone());
+                }
+            }
+        }
+        for key in segment_keys(&names) {
             let name = manifest_key(&key)?;
             let Some(meta) = self.local.metadata(&key).await? else {
                 tracing::error!(%key, "Нет данных для локального манифеста");
@@ -146,16 +190,66 @@ impl<'a> HistorySync<'a> {
 // Перед переносом игнорируем отметки прошлых проверок и сверяем обе стороны заново.
 pub(crate) async fn audit(
     local: &dyn HistoryStorage,
-    remote: &dyn HistoryStorage,
+    remote: Option<&dyn HistoryStorage>,
 ) -> Result<SyncReport, StorageError> {
-    let mut keys = segment_keys(local.list().await?);
-    keys.extend(segment_keys(remote.list().await?));
+    let locals = local.list().await?;
+    let remotes = match remote {
+        Some(store) => store.list().await?,
+        None => Vec::new(),
+    };
+    let mut keys = segment_keys(&locals);
+    keys.extend(segment_keys(&remotes));
+    let stores: Vec<_> = std::iter::once(local).chain(remote).collect();
     let mut report = SyncReport::default();
+    let gaps: std::collections::BTreeSet<_> = locals
+        .iter()
+        .chain(&remotes)
+        .filter(|key| key.ends_with(".gap"))
+        .cloned()
+        .collect();
+    report.gaps.extend(gaps.iter().cloned());
+    for key in gaps {
+        let result = async {
+            let mut first = None;
+            for store in &stores {
+                let bytes = read_marker(*store, &key)
+                    .await?
+                    .ok_or(StorageError::Integrity)?;
+                if first.as_ref().is_some_and(|previous| previous != &bytes) {
+                    return Err(StorageError::Integrity);
+                }
+                first = Some(bytes);
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                if remote.is_some() {
+                    report.matched.push(key);
+                } else {
+                    report.verified += 1;
+                }
+            }
+            Err(StorageError::Integrity | StorageError::Key) => report.conflicts.push(key),
+            Err(error) => return Err(error),
+        }
+    }
+    for key in locals
+        .iter()
+        .chain(&remotes)
+        .filter(|key| key.ends_with(".part"))
+    {
+        let marker = format!("{}.gap", key.trim_end_matches(".part"));
+        if !report.gaps.contains(&marker) && !report.conflicts.contains(key) {
+            report.conflicts.push(key.clone());
+        }
+    }
     for key in keys {
         let name = manifest_key(&key)?;
         let result = async {
             let mut first = None;
-            for store in [local, remote] {
+            for store in &stores {
                 let raw = store.read(&name).await?.ok_or(StorageError::Integrity)?;
                 let data = store.read(&key).await?.ok_or(StorageError::Integrity)?;
                 let manifest = Manifest::parse(&raw, &key, data.len() as u64)?;
@@ -171,7 +265,13 @@ pub(crate) async fn audit(
         }
         .await;
         match result {
-            Ok(()) => report.matched.push(key),
+            Ok(()) => {
+                if remote.is_some() {
+                    report.matched.push(key);
+                } else {
+                    report.verified += 1;
+                }
+            }
             Err(StorageError::Integrity | StorageError::Key) => report.conflicts.push(key),
             Err(error) => return Err(error),
         }
@@ -179,15 +279,81 @@ pub(crate) async fn audit(
     Ok(report)
 }
 
-fn segment_keys(names: Vec<String>) -> std::collections::BTreeSet<String> {
+fn segment_keys(names: &[String]) -> std::collections::BTreeSet<String> {
+    let all: std::collections::HashSet<_> = names.iter().map(String::as_str).collect();
     names
-        .into_iter()
+        .iter()
         .filter_map(|name| {
             if let Some(stem) = name.strip_suffix(".json") {
                 Some(format!("{stem}.zst"))
+            } else if let Some(stem) = name.strip_suffix(".zst") {
+                if all.contains(format!("{stem}.gap").as_str())
+                    && !all.contains(format!("{stem}.json").as_str())
+                {
+                    // Незавершённый orphan представлен gap, не публикуем его байты как сегмент.
+                    None
+                } else {
+                    Some(name.clone())
+                }
             } else {
-                name.ends_with(".zst").then_some(name)
+                None
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::archive::{gap, local::Local};
+    use std::fs;
+
+    #[tokio::test]
+    async fn copied_gap_remains_visible_and_conflict_is_never_overwritten()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local = tempfile::tempdir()?;
+        let remote = tempfile::tempdir()?;
+        for dir in [&local, &remote] {
+            fs::create_dir(dir.path().join("live"))?;
+        }
+        let stem = format!("binance-{}-0000000000000007", uuid::Uuid::new_v4());
+        let live = local.path().join("live");
+        let raw = live.join(format!("{stem}.zst"));
+        fs::write(&raw, b"unpublished")?;
+        gap::recover(&live)?;
+        let marker = raw.with_extension("gap");
+        let content = fs::read(&marker)?;
+        gap::recover(&live)?;
+        assert_eq!(fs::read(&marker)?, content);
+        let source = Local::new(local.path().into());
+        let target = Local::new(remote.path().into());
+        let key = format!("live/{stem}.gap");
+        let report = audit(&source, Some(&target)).await?;
+        assert_eq!(report.conflicts.as_slice(), std::slice::from_ref(&key));
+        let synced = HistorySync::new(&source, &target, "mock")
+            .sync_pending()
+            .await?;
+        assert_eq!(synced.uploaded.as_slice(), std::slice::from_ref(&key));
+        assert_eq!(synced.gaps.as_slice(), std::slice::from_ref(&key));
+        assert_eq!(target.list().await?.as_slice(), std::slice::from_ref(&key));
+        let report = audit(&source, Some(&target)).await?;
+        assert_eq!(report.matched.as_slice(), std::slice::from_ref(&key));
+        assert_eq!(report.gaps.as_slice(), std::slice::from_ref(&key));
+        assert!(report.conflicts.is_empty());
+        let other = remote.path().join(&key);
+        let mut modified: serde_json::Value = serde_json::from_slice(&content)?;
+        modified["observed_bytes"] = serde_json::json!(1000);
+        let changed = serde_json::to_vec(&modified)?;
+        fs::write(&other, &changed)?;
+        let report = audit(&source, Some(&target)).await?;
+        assert_eq!(report.conflicts.as_slice(), std::slice::from_ref(&key));
+        let report = HistorySync::new(&source, &target, "mock")
+            .sync_pending()
+            .await?;
+        assert_eq!(report.conflicts, [key]);
+        assert_eq!(fs::read(other)?, changed);
+        assert_eq!(fs::read(marker)?, content);
+        assert_eq!(fs::read(raw)?, b"unpublished");
+        Ok(())
+    }
 }
