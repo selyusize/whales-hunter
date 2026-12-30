@@ -1,4 +1,5 @@
 use super::format::{self, Entry, Footer, Header, Record};
+use crate::infrastructure::archive::journal_catalog;
 use crate::{
     Error,
     observation::entity::{
@@ -11,13 +12,18 @@ use std::{
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
 pub struct JournalWriter {
     file: BufWriter<File>,
     directory: File,
+    path: PathBuf,
+    managed: bool,
+    part: usize,
+    part_bytes: u64,
+    part_limit: u64,
     origin: Instant,
     max_bytes: u64,
     bytes: u64,
@@ -30,11 +36,47 @@ pub struct JournalWriter {
 impl JournalWriter {
     pub fn create(
         path: &Path,
-        mut profiles: Vec<ResearchProfile>,
+        profiles: Vec<ResearchProfile>,
         max_bytes: u64,
         origin: Instant,
     ) -> Result<Self, Error> {
-        if max_bytes == 0 || max_bytes > format::MAX_BYTES {
+        Self::open(path, profiles, max_bytes, None, origin)
+    }
+
+    /// В режиме каталога finish публикует единый индекс после последней части.
+    pub fn create_rotating(
+        path: &Path,
+        profiles: Vec<ResearchProfile>,
+        max_bytes: u64,
+        part_limit: u64,
+        origin: Instant,
+    ) -> Result<Self, Error> {
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let path = journal_catalog::managed_path(dir, path)?.ok_or(Error::Integrity)?;
+        if path.with_extension("manifest").try_exists()?
+            || path.with_extension("gap").try_exists()?
+        {
+            return Err(Error::Integrity);
+        }
+        Self::open(&path, profiles, max_bytes, Some(part_limit), origin)
+    }
+
+    fn open(
+        path: &Path,
+        mut profiles: Vec<ResearchProfile>,
+        max_bytes: u64,
+        rotation: Option<u64>,
+        origin: Instant,
+    ) -> Result<Self, Error> {
+        let part_limit = rotation.unwrap_or(max_bytes);
+        if max_bytes == 0
+            || max_bytes > format::MAX_BYTES
+            || part_limit == 0
+            || part_limit > format::MAX_BYTES
+        {
             return Err(Error::Config(
                 "Недопустимый лимит контрольного журнала".into(),
             ));
@@ -62,13 +104,13 @@ impl JournalWriter {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let directory = File::open(parent)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
         let mut writer = Self {
-            file: BufWriter::new(file),
+            file: create_part(path)?,
+            path: path.into(),
+            managed: rotation.is_some(),
+            part: 0,
+            part_bytes: 0,
+            part_limit,
             directory,
             origin,
             max_bytes,
@@ -132,6 +174,9 @@ impl JournalWriter {
         }))?;
         self.file.get_ref().sync_all()?;
         self.directory.sync_all()?;
+        if self.managed {
+            journal_catalog::close(&self.path)?;
+        }
         self.finished = true;
         self.failed = false;
         Ok(())
@@ -146,12 +191,33 @@ impl JournalWriter {
             .checked_add(len)
             .filter(|n| *n <= self.max_bytes)
             .ok_or(Error::Capacity)?;
-        if len > format::MAX_LINE {
+        if len > format::MAX_LINE || len > self.part_limit {
             return Err(Error::Capacity);
         }
+        if self.part_bytes + len > self.part_limit {
+            self.part += 1;
+            if self.part >= format::MAX_PARTS {
+                return Err(Error::Capacity);
+            }
+            self.file.get_ref().sync_all()?;
+            self.file = create_part(&self.path.with_added_extension(format!("{:06}", self.part)))?;
+            self.directory.sync_all()?;
+            self.part_bytes = 0;
+        }
         self.file.write_all(&line)?;
+        self.part_bytes += len;
         self.file.flush()?;
         self.bytes = next;
         Ok(())
     }
+}
+
+fn create_part(path: &Path) -> Result<BufWriter<File>, Error> {
+    Ok(BufWriter::new(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?,
+    ))
 }

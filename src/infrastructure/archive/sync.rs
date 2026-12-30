@@ -126,7 +126,7 @@ impl<'a> HistorySync<'a> {
             };
             let manifest = journal_catalog::manifest_key(&key)?;
             let result = if names.contains(&manifest) {
-                self.copy_journal(&key).await
+                self.copy_journal(&key, &names).await
             } else {
                 report.open_journals.push(key.clone());
                 Err(StorageError::Unavailable)
@@ -138,6 +138,14 @@ impl<'a> HistorySync<'a> {
                 Err(StorageError::Integrity | StorageError::Key) => report.conflicts.push(key),
                 Err(error) => {
                     tracing::warn!(%key,%error,"Контрольный журнал ожидает закрытия или повторной выгрузки");
+                    for name in names
+                        .iter()
+                        .filter(|n| journal_catalog::part_base(n) == Some(key.as_str()))
+                    {
+                        if let Some(part) = self.local.metadata(name).await? {
+                            report.pending_bytes = report.pending_bytes.saturating_add(part.size);
+                        }
+                    }
                     report.pending_bytes = report.pending_bytes.saturating_add(meta.size);
                     report.oldest_pending_seconds = report.oldest_pending_seconds.max(
                         now.duration_since(meta.modified)
@@ -151,10 +159,13 @@ impl<'a> HistorySync<'a> {
         Ok(report)
     }
 
-    async fn copy_journal(&self, key: &str) -> Result<Outcome, StorageError> {
+    async fn copy_journal(&self, key: &str, names: &[String]) -> Result<Outcome, StorageError> {
         let manifest = journal_catalog::read_manifest(self.local, key)
             .await?
             .ok_or(StorageError::Unavailable)?;
+        if !manifest.layout_matches(names) {
+            return Err(StorageError::Integrity);
+        }
         let canonical = serde_json::to_vec(&manifest).map_err(|_| StorageError::Integrity)?;
         let stamp = hex::encode(
             Sha256::new()
@@ -168,7 +179,6 @@ impl<'a> HistorySync<'a> {
         if self.local.metadata(&mark).await?.is_some() {
             return Ok(Outcome::Verified);
         }
-        let bytes = journal_catalog::read_verified(self.local, key, &manifest).await?;
         let remote_manifest = journal_catalog::read_manifest(self.remote, key).await?;
         if remote_manifest
             .as_ref()
@@ -176,13 +186,9 @@ impl<'a> HistorySync<'a> {
         {
             return Err(StorageError::Integrity);
         }
-        let created = if self.remote.metadata(key).await?.is_none() {
-            self.remote.create(key, bytes).await?
-        } else {
-            drop(bytes);
-            false
-        };
-        journal_catalog::read_verified(self.remote, key, &manifest).await?;
+        let created =
+            journal_catalog::read_verified(self.local, &manifest, Some(self.remote)).await?;
+        journal_catalog::read_verified(self.remote, &manifest, None).await?;
         if remote_manifest.is_none() {
             self.remote
                 .create(&journal_catalog::manifest_key(key)?, canonical)
@@ -389,7 +395,12 @@ pub(crate) async fn audit(
                 if first.as_ref().is_some_and(|previous| previous != &manifest) {
                     return Err(StorageError::Integrity);
                 }
-                journal_catalog::read_verified(*store, &key, &manifest).await?;
+                if !manifest.layout_matches(&locals)
+                    || (remote.is_some() && !manifest.layout_matches(&remotes))
+                {
+                    return Err(StorageError::Integrity);
+                }
+                journal_catalog::read_verified(*store, &manifest, None).await?;
                 manifest.require_raw_ranges(&ranges)?;
                 first = Some(manifest);
             }

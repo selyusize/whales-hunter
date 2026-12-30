@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 pub const VERSION: u32 = 2;
 pub const ENGINE: &str = "whales-research-v2";
 pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_PART_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_PARTS: usize = 8192;
 pub const MAX_LINE: u64 = 2 * 1024 * 1024;
 pub const MAX_RECORDS: u64 = 2_000_000;
 pub const MAX_OBSERVATIONS: usize = 100_000;

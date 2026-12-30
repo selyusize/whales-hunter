@@ -20,6 +20,7 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
         .env("WHALES_HEALTH_FILE", &health)
         .env("WHALES_RUN_SECONDS", "15")
         .env("WHALES_RESEARCH_JOURNAL", &journal)
+        .env("WHALES_JOURNAL_PART_BYTES", "4096")
         .env("WHALES_BUDGET_GB", "2")
         .stdout(File::create(&log)?);
     let mut servers = Vec::new();
@@ -224,7 +225,29 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
                 .is_some_and(|seq| seq <= last.sequence)
         );
     }
-    assert_eq!(catalog["stored_bytes"], std::fs::metadata(&journal)?.len());
+    assert_eq!(catalog["version"], 2, "ожидался индекс частей журнала");
+    let parts = catalog["parts"].as_array().ok_or("parts")?;
+    assert!(parts.len() >= 3);
+    let mut journal_text = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        let path = dir.path().join(part["key"].as_str().ok_or("key")?);
+        if i == 0 {
+            assert_eq!(path, journal);
+        } else {
+            assert_eq!(path, journal.with_extension(format!("ndjson.{i:06}")));
+        }
+        let bytes = std::fs::read(&path)?;
+        assert!(bytes.len() <= 4096 && bytes.ends_with(b"\n"));
+        assert_eq!(part["stored_bytes"], bytes.len());
+        assert_eq!(
+            part["sha256"],
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes))
+        );
+        journal_text.push_str(std::str::from_utf8(&bytes)?);
+    }
+    assert_eq!(catalog["stored_bytes"], journal_text.len());
+    let single = dir.path().join("single.ndjson");
+    std::fs::write(&single, &journal_text)?;
     let listed = Command::new(env!("CARGO_BIN_EXE_whales"))
         .env_clear()
         .env("BYBIT_HISTORY_ROOT", dir.path())
@@ -256,7 +279,13 @@ async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::E
     );
     let absent = dir.path().join("missing.zst");
     assert!(whales::replay_research_with_archives(journal.clone(), vec![absent]).is_err());
-    let journal_text = std::fs::read_to_string(&journal)?;
+    assert_eq!(
+        serde_json::to_value(&replayed)?,
+        serde_json::to_value(whales::replay_research_with_archives(
+            single,
+            raw_paths.clone()
+        )?)?
+    );
     assert!(journal_text.contains("\"kind\":\"begin\""));
     assert!(journal_text.contains("\"kind\":\"subscribed_at\""));
     assert!(journal_text.contains("\"kind\":\"end\""));

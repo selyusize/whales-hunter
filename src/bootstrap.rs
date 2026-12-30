@@ -3,6 +3,7 @@ use infrastructure::archive::{
     replay::{ArchiveReplay, History},
     s3,
 };
+use infrastructure::journal::writer::JournalWriter;
 use std::{
     fs::File,
     path::PathBuf,
@@ -60,14 +61,28 @@ pub async fn run() -> Result<(), Error> {
         .transpose()?
         .flatten();
     let journal = match journal_path {
-        Some(path) => Some(Arc::new(Mutex::new(
-            infrastructure::journal::writer::JournalWriter::create(
-                &path,
-                configurations,
-                journal_limit,
-                std::time::Instant::now(),
-            )?,
-        ))),
+        Some(path) => {
+            let origin = std::time::Instant::now();
+            let writer = if let Some(path) = &managed_journal {
+                let part_limit = config::option("WHALES_JOURNAL_PART_BYTES")
+                    .map(|s| {
+                        s.parse::<u64>()
+                            .map_err(|_| Error::Config("WHALES_JOURNAL_PART_BYTES".into()))
+                    })
+                    .transpose()?
+                    .unwrap_or(infrastructure::journal::format::DEFAULT_PART_BYTES);
+                JournalWriter::create_rotating(
+                    path,
+                    configurations,
+                    journal_limit,
+                    part_limit,
+                    origin,
+                )?
+            } else {
+                JournalWriter::create(&path, configurations, journal_limit, origin)?
+            };
+            Some(Arc::new(Mutex::new(writer)))
+        }
         None if profiles.is_empty() => None,
         None => {
             return Err(Error::Config(
@@ -177,16 +192,16 @@ pub async fn run() -> Result<(), Error> {
     }
     if let Some(journal) = journal {
         if outcome.is_ok() {
-            outcome = journal.lock().map_err(|_| Error::Integrity)?.finish();
+            outcome = tokio::task::spawn_blocking(move || {
+                journal.lock().map_err(|_| Error::Integrity)?.finish()
+            })
+            .await?;
+        } else {
+            drop(journal);
         }
-        drop(journal);
-        if let Some(path) = managed_journal {
-            if outcome.is_ok() {
-                outcome = infrastructure::archive::journal_catalog::close(&path);
-            } else {
-                let recovered = infrastructure::archive::journal_catalog::recover(&dir);
-                outcome = outcome.and(recovered);
-            }
+        if managed_journal.is_some() && outcome.is_err() {
+            let recovered = infrastructure::archive::journal_catalog::recover(&dir);
+            outcome = outcome.and(recovered);
         }
     }
     if let Some(history) = history
@@ -337,10 +352,8 @@ pub fn replay_research_with_archives(
         entity::archive_segment::archive_segment::Continuity,
         port::replay_source::{ReplaySource, SourceEntry},
     };
-    use infrastructure::journal::{format, reader::JournalReader};
-    let mut reader = JournalReader::open(&path)?;
-    let profiles = profile_map(std::mem::take(&mut reader.profiles))?;
-    let listener = crate::IngestListener::new(Arc::new(crate::IngestHandler::new(profiles)));
+    use infrastructure::journal::format;
+    let mut listener = None;
     let origin = std::time::Instant::now();
     let mut observations = Vec::new();
     let mut transitions = Vec::new();
@@ -381,79 +394,92 @@ pub fn replay_research_with_archives(
             }
         }
     }
-    while let Some(record) = reader.read_next()? {
-        if verify_raw && let Some(event) = record.input.event() {
-            let reference = (
-                event.venue,
-                event.session_id,
-                event.frame_sequence,
-                event.event_index,
-            );
-            if raw.remove(&reference) != Some(format::digest(event)?) {
+    let (records, final_sha256, profile_sha256) =
+        infrastructure::archive::journal_catalog::replay(&path, |entry| {
+            let record = match entry {
+                format::Entry::Header(header) => {
+                    let profiles = profile_map(header.profiles)?;
+                    listener = Some(crate::IngestListener::new(Arc::new(
+                        crate::IngestHandler::new(profiles),
+                    )));
+                    return Ok(());
+                }
+                format::Entry::Footer(_) => return Ok(()),
+                format::Entry::Record(record) => record,
+            };
+            let listener = listener.as_ref().ok_or(Error::Integrity)?;
+            if verify_raw && let Some(event) = record.input.event() {
+                let reference = (
+                    event.venue,
+                    event.session_id,
+                    event.frame_sequence,
+                    event.event_index,
+                );
+                if raw.remove(&reference) != Some(format::digest(event)?) {
+                    return Err(Error::Archive(format!(
+                        "Нет совпадающего сырого кадра для записи {}",
+                        record.sequence
+                    )));
+                }
+                raw_verified = raw_verified.checked_add(1).ok_or(Error::Integrity)?;
+            }
+            let result = listener.listen(record.input.restore(origin)?)?;
+            if format::digest(&result)? != record.result_sha256 {
                 return Err(Error::Archive(format!(
-                    "Нет совпадающего сырого кадра для записи {}",
+                    "Результат replay отличается на записи {}",
                     record.sequence
                 )));
             }
-            raw_verified = raw_verified.checked_add(1).ok_or(Error::Integrity)?;
-        }
-        let result = listener.listen(record.input.restore(origin)?)?;
-        if format::digest(&result)? != record.result_sha256 {
-            return Err(Error::Archive(format!(
-                "Результат replay отличается на записи {}",
-                record.sequence
-            )));
-        }
-        if observations
-            .len()
-            .saturating_add(result.research_observations.len())
-            > format::MAX_OBSERVATIONS
-        {
-            return Err(Error::Capacity);
-        }
-        let detectors_changed =
-            detector_states.insert(result.key.clone(), result.detectors) != Some(result.detectors);
-        if result.changed
-            || detectors_changed
-            || result.reason.is_some()
-            || result.request_book_recovery
-            || result.request_trade_reconnect
-            || result.research_late_trade
-        {
-            if transitions.len() >= format::MAX_OBSERVATIONS {
+            if observations
+                .len()
+                .saturating_add(result.research_observations.len())
+                > format::MAX_OBSERVATIONS
+            {
                 return Err(Error::Capacity);
             }
-            transitions.push(JournalTransition {
-                sequence: record.sequence,
-                key: result.key,
-                session_id: result.session_id,
-                transport_ready: result.transport_ready,
-                book_quality: result.book_quality,
-                trades_quality: result.trades_quality,
-                ticker_quality: result.ticker_quality,
-                liquidation_quality: result.liquidation_quality,
-                heartbeat_quality: result.heartbeat_quality,
-                flow_usable: result.flow_usable,
-                book_usable: result.book_usable,
-                request_book_recovery: result.request_book_recovery,
-                request_trade_reconnect: result.request_trade_reconnect,
-                detectors: result.detectors,
-                late_trade: result.research_late_trade,
-                reason: result.reason,
-            });
-        }
-        observations.extend(result.research_observations);
-    }
+            let detectors_changed = detector_states.insert(result.key.clone(), result.detectors)
+                != Some(result.detectors);
+            if result.changed
+                || detectors_changed
+                || result.reason.is_some()
+                || result.request_book_recovery
+                || result.request_trade_reconnect
+                || result.research_late_trade
+            {
+                if transitions.len() >= format::MAX_OBSERVATIONS {
+                    return Err(Error::Capacity);
+                }
+                transitions.push(JournalTransition {
+                    sequence: record.sequence,
+                    key: result.key,
+                    session_id: result.session_id,
+                    transport_ready: result.transport_ready,
+                    book_quality: result.book_quality,
+                    trades_quality: result.trades_quality,
+                    ticker_quality: result.ticker_quality,
+                    liquidation_quality: result.liquidation_quality,
+                    heartbeat_quality: result.heartbeat_quality,
+                    flow_usable: result.flow_usable,
+                    book_usable: result.book_usable,
+                    request_book_recovery: result.request_book_recovery,
+                    request_trade_reconnect: result.request_trade_reconnect,
+                    detectors: result.detectors,
+                    late_trade: result.research_late_trade,
+                    reason: result.reason,
+                });
+            }
+            observations.extend(result.research_observations);
+            Ok(())
+        })?;
     if verify_raw && !raw.is_empty() {
         return Err(Error::Archive(
             "В сыром архиве есть события, отсутствующие в журнале".into(),
         ));
     }
-    let (records, final_sha256) = reader.verified_summary()?;
     Ok(JournalReplayReport {
         version: format::VERSION,
         records,
-        profile_sha256: reader.profile_sha256,
+        profile_sha256,
         final_sha256,
         raw_events_verified: verify_raw.then_some(raw_verified),
         raw_gaps_observed: verify_raw.then_some(raw_gaps),

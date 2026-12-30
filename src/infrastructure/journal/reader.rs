@@ -1,118 +1,96 @@
-use super::format::{self, Entry, Record};
-use crate::{Error, observation::entity::research::research::ResearchProfile};
-use std::{
-    fs::File,
-    io::{BufRead, BufReader, Read},
-    path::Path,
-};
+use super::format::{self, Entry};
+use crate::Error;
+use sha2::{Digest, Sha256};
+use std::io::{BufRead, Read};
 
-pub struct JournalReader<R: Read = File> {
-    file: BufReader<R>,
-    pub profiles: Vec<ResearchProfile>,
+#[derive(Default)]
+pub struct JournalReader {
     pub profile_sha256: String,
-    count: u64,
-    chain: String,
+    pub count: u64,
+    pub chain: String,
+    pub bytes: u64,
+    pub sha256: Sha256,
     finished: bool,
-    bytes: u64,
 }
 
-impl JournalReader<File> {
-    pub fn open(path: &Path) -> Result<Self, Error> {
-        let file = File::open(path)?;
-        if !file.metadata()?.is_file() || file.metadata()?.len() > format::MAX_BYTES {
-            return Err(Error::Capacity);
-        }
-        let size = file.metadata()?.len();
-        Self::from_reader(file, size)
-    }
-}
-
-impl<R: Read> JournalReader<R> {
-    pub fn from_reader(source: R, size: u64) -> Result<Self, Error> {
-        if size > format::MAX_BYTES {
-            return Err(Error::Capacity);
-        }
-        let mut reader = Self {
-            file: BufReader::new(source),
-            profiles: Vec::new(),
-            profile_sha256: String::new(),
-            count: 0,
-            chain: String::new(),
-            finished: false,
-            bytes: 0,
-        };
-        let Entry::Header(header) = reader.line()?.ok_or(Error::Integrity)? else {
-            return Err(Error::Integrity);
-        };
-        if header.version != format::VERSION
-            || header.engine != format::ENGINE
-            || header.profiles_sha256 != format::digest(&header.profiles)?
-        {
-            return Err(Error::Integrity);
-        }
-        reader.chain = format::digest(&header)?;
-        reader.profile_sha256 = header.profiles_sha256;
-        reader.profiles = header.profiles;
-        Ok(reader)
-    }
-
-    pub fn read_next(&mut self) -> Result<Option<Record>, Error> {
-        if self.finished {
-            return Ok(None);
-        }
-        match self.line()?.ok_or(Error::Integrity)? {
-            Entry::Record(record) => {
-                if record.sequence != self.count.checked_add(1).ok_or(Error::Integrity)?
-                    || record.sequence > format::MAX_RECORDS
-                    || record.previous_sha256 != self.chain
-                    || !format::valid_digest(&record.result_sha256)
-                    || format::record_digest(&record)? != record.sha256
-                {
-                    return Err(Error::Integrity);
-                }
-                self.count = record.sequence;
-                self.chain = record.sha256.clone();
-                Ok(Some(*record))
+impl JournalReader {
+    // Граница файла допустима между любыми двумя записями. Состояние
+    // проверки заголовка, последовательности и footer общее для всех частей.
+    pub fn read_part(
+        &mut self,
+        mut source: impl BufRead,
+        mut consume: impl FnMut(Entry) -> Result<(), Error>,
+    ) -> Result<String, Error> {
+        let start = self.bytes;
+        let mut hash = Sha256::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let size = source
+                .by_ref()
+                .take(format::MAX_LINE + 1)
+                .read_until(b'\n', &mut line)? as u64;
+            if size == 0 {
+                break;
             }
-            Entry::Footer(footer) => {
-                if footer.records != self.count
-                    || footer.chain_sha256 != self.chain
-                    || self.line()?.is_some()
-                {
-                    return Err(Error::Integrity);
-                }
-                self.finished = true;
-                Ok(None)
+            if self.finished || size > format::MAX_LINE || line.last() != Some(&b'\n') {
+                return Err(Error::Integrity);
             }
-            Entry::Header(_) => Err(Error::Integrity),
+            self.bytes = self
+                .bytes
+                .checked_add(size)
+                .filter(|n| *n <= format::MAX_BYTES)
+                .ok_or(Error::Capacity)?;
+            self.sha256.update(&line);
+            hash.update(&line);
+            let entry: Entry = serde_json::from_slice(&line)?;
+            match &entry {
+                Entry::Header(header) => {
+                    if !self.chain.is_empty()
+                        || header.version != format::VERSION
+                        || header.engine != format::ENGINE
+                        || header.profiles_sha256 != format::digest(&header.profiles)?
+                    {
+                        return Err(Error::Integrity);
+                    }
+                    self.chain = format::digest(header)?;
+                    self.profile_sha256 = header.profiles_sha256.clone();
+                }
+                Entry::Record(record) => {
+                    if self.chain.is_empty()
+                        || record.sequence != self.count + 1
+                        || record.sequence > format::MAX_RECORDS
+                        || record.previous_sha256 != self.chain
+                        || !format::valid_digest(&record.result_sha256)
+                        || format::record_digest(record)? != record.sha256
+                    {
+                        return Err(Error::Integrity);
+                    }
+                    self.count = record.sequence;
+                    self.chain = record.sha256.clone();
+                }
+                Entry::Footer(footer) => {
+                    if self.chain.is_empty()
+                        || footer.records != self.count
+                        || footer.chain_sha256 != self.chain
+                    {
+                        return Err(Error::Integrity);
+                    }
+                    self.finished = true;
+                }
+            }
+            consume(entry)?;
         }
+        if self.bytes == start {
+            return Err(Error::Integrity);
+        }
+        Ok(hex::encode(hash.finalize()))
     }
 
-    pub fn verified_summary(&self) -> Result<(u64, String), Error> {
+    pub fn verify_footer(&self) -> Result<(), Error> {
         if !self.finished {
             return Err(Error::Integrity);
         }
-        Ok((self.count, self.chain.clone()))
-    }
-
-    fn line(&mut self) -> Result<Option<Entry>, Error> {
-        let mut line = Vec::new();
-        let size = self
-            .file
-            .by_ref()
-            .take(format::MAX_LINE + 1)
-            .read_until(b'\n', &mut line)? as u64;
-        if size == 0 {
-            return Ok(None);
-        }
-        self.bytes = self
-            .bytes
-            .checked_add(size)
-            .filter(|n| *n <= format::MAX_BYTES)
-            .ok_or(Error::Capacity)?;
-        if size > format::MAX_LINE || line.last() != Some(&b'\n') {
-            return Err(Error::Integrity);
-        }
-        Ok(Some(serde_json::from_slice(&line)?))
+        Ok(())
     }
 }

@@ -7,11 +7,11 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -45,6 +45,32 @@ pub(super) struct JournalManifest {
     records: u64,
     chain_sha256: String,
     sessions: Vec<SessionRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    key: String,
+    stored_bytes: u64,
+    sha256: String,
+    records_through: u64,
+    chain_sha256: String,
+}
+
+fn part_key(key: &str, index: usize) -> String {
+    if index == 0 {
+        key.into()
+    } else {
+        format!("{key}.{index:06}")
+    }
+}
+
+pub(super) fn part_base(name: &str) -> Option<&str> {
+    let (base, number) = name.rsplit_once('.')?;
+    (base.ends_with(SUFFIX) && number.len() == 6 && number.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(base)
 }
 
 pub(super) fn manifest_key(key: &str) -> Result<String, StorageError> {
@@ -59,6 +85,7 @@ pub(super) fn keys(names: &[String]) -> BTreeSet<String> {
     names
         .iter()
         .filter_map(|name| {
+            let name = part_base(name).unwrap_or(name);
             if let Some(stem) = name.strip_suffix(MANIFEST_SUFFIX) {
                 Some(format!("{stem}{SUFFIX}"))
             } else if let Some(stem) = name
@@ -70,7 +97,7 @@ pub(super) fn keys(names: &[String]) -> BTreeSet<String> {
                 {
                     None
                 } else {
-                    Some((*name).to_owned())
+                    Some(name.to_owned())
                 }
             } else {
                 None
@@ -79,63 +106,99 @@ pub(super) fn keys(names: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
-impl JournalManifest {
-    fn scan(key: &str, data: &[u8]) -> Result<Self, Error> {
-        manifest_key(key)?;
-        let mut reader = JournalReader::from_reader(data, data.len() as u64)?;
-        let profile_sha256 = reader.profile_sha256.clone();
-        let mut sessions = BTreeMap::new();
-        while let Some(record) = reader.read_next()? {
-            let (venue, session_id) = record.input.session();
-            if !sessions.contains_key(&(venue, session_id)) && sessions.len() >= MAX_SESSIONS {
-                return Err(Error::Capacity);
-            }
-            let row = sessions.entry((venue, session_id)).or_insert(SessionRef {
-                venue,
-                session_id,
-                first_event_frame: None,
-                last_event_frame: None,
-                normalized_events: 0,
-                subscribed: false,
-                inputs: 0,
-            });
-            row.inputs += 1;
-            row.subscribed |= matches!(
-                record.input,
-                CapturedInput::Subscribed { .. } | CapturedInput::SubscribedAt { .. }
-            );
-            if let Some(event) = record.input.event() {
-                let seq = event.frame_sequence;
-                if seq == 0 {
-                    return Err(Error::Integrity);
-                }
-                row.first_event_frame =
-                    Some(row.first_event_frame.map_or(seq, |first| first.min(seq)));
-                row.last_event_frame = Some(row.last_event_frame.map_or(seq, |last| last.max(seq)));
-                row.normalized_events += 1;
-            }
+#[derive(Default)]
+struct Scan {
+    reader: JournalReader,
+    sessions: BTreeMap<(MarketVenue, Uuid), SessionRef>,
+    parts: Vec<Part>,
+}
+
+impl Scan {
+    fn push(
+        &mut self,
+        key: &str,
+        data: impl BufRead,
+        mut consume: impl FnMut(format::Entry) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if self.parts.len() >= format::MAX_PARTS {
+            return Err(Error::Capacity);
         }
-        let (records, chain_sha256) = reader.verified_summary()?;
-        Ok(Self {
-            version: 1,
-            key: key.into(),
-            stored_bytes: data.len() as u64,
-            sha256: hex::encode(Sha256::digest(data)),
-            profile_sha256,
-            records,
-            chain_sha256,
-            sessions: sessions.into_values().collect(),
-        })
+        let start = self.reader.bytes;
+        let sessions = &mut self.sessions;
+        let sha256 = self.reader.read_part(data, |entry| {
+            if let format::Entry::Record(record) = &entry {
+                let (venue, session_id) = record.input.session();
+                if !sessions.contains_key(&(venue, session_id)) && sessions.len() >= MAX_SESSIONS {
+                    return Err(Error::Capacity);
+                }
+                let row = sessions.entry((venue, session_id)).or_insert(SessionRef {
+                    venue,
+                    session_id,
+                    first_event_frame: None,
+                    last_event_frame: None,
+                    normalized_events: 0,
+                    subscribed: false,
+                    inputs: 0,
+                });
+                row.inputs += 1;
+                row.subscribed |= matches!(
+                    record.input,
+                    CapturedInput::Subscribed { .. } | CapturedInput::SubscribedAt { .. }
+                );
+                if let Some(event) = record.input.event() {
+                    let seq = event.frame_sequence;
+                    if seq == 0 {
+                        return Err(Error::Integrity);
+                    }
+                    row.first_event_frame =
+                        Some(row.first_event_frame.map_or(seq, |first| first.min(seq)));
+                    row.last_event_frame =
+                        Some(row.last_event_frame.map_or(seq, |last| last.max(seq)));
+                    row.normalized_events += 1;
+                }
+            }
+            consume(entry)
+        })?;
+        self.parts.push(Part {
+            key: part_key(key, self.parts.len()),
+            stored_bytes: self.reader.bytes - start,
+            sha256,
+            records_through: self.reader.count,
+            chain_sha256: self.reader.chain.clone(),
+        });
+        Ok(())
     }
 
+    fn finish(mut self, key: &str) -> Result<JournalManifest, Error> {
+        self.reader.verify_footer()?;
+        if self.parts.len() == 1 {
+            self.parts.clear();
+        }
+        Ok(JournalManifest {
+            version: if self.parts.is_empty() { 1 } else { 2 },
+            key: key.into(),
+            stored_bytes: self.reader.bytes,
+            sha256: hex::encode(self.reader.sha256.finalize()),
+            profile_sha256: self.reader.profile_sha256,
+            records: self.reader.count,
+            chain_sha256: self.reader.chain,
+            sessions: self.sessions.into_values().collect(),
+            parts: self.parts,
+        })
+    }
+}
+
+impl JournalManifest {
     pub(super) fn parse(bytes: &[u8], key: &str) -> Result<Self, StorageError> {
         manifest_key(key)?;
         if bytes.len() as u64 > MAX_MANIFEST {
             return Err(StorageError::Integrity);
         }
         let manifest: Self = serde_json::from_slice(bytes).map_err(|_| StorageError::Integrity)?;
-        if manifest.version != 1
-            || manifest.key != key
+        if !matches!(
+            (manifest.version, manifest.parts.len()),
+            (1, 0) | (2, 2..=format::MAX_PARTS)
+        ) || manifest.key != key
             || manifest.stored_bytes == 0
             || manifest.stored_bytes > format::MAX_BYTES
             || manifest.records > format::MAX_RECORDS
@@ -144,6 +207,23 @@ impl JournalManifest {
             || !format::valid_digest(&manifest.profile_sha256)
             || !format::valid_digest(&manifest.chain_sha256)
         {
+            return Err(StorageError::Integrity);
+        }
+        let mut total = 0u64;
+        for (index, part) in manifest.parts.iter().enumerate() {
+            if part.key != part_key(key, index)
+                || part.stored_bytes == 0
+                || !format::valid_digest(&part.sha256)
+                || !format::valid_digest(&part.chain_sha256)
+                || part.records_through > manifest.records
+            {
+                return Err(StorageError::Integrity);
+            }
+            total = total
+                .checked_add(part.stored_bytes)
+                .ok_or(StorageError::Integrity)?;
+        }
+        if manifest.version == 2 && total != manifest.stored_bytes {
             return Err(StorageError::Integrity);
         }
         Ok(manifest)
@@ -185,13 +265,12 @@ impl JournalManifest {
         Ok(())
     }
 
-    pub(super) fn verify(&self, bytes: &[u8]) -> Result<(), StorageError> {
-        if self.stored_bytes != bytes.len() as u64
-            || Self::scan(&self.key, bytes).map_err(|_| StorageError::Integrity)? != *self
-        {
-            return Err(StorageError::Integrity);
-        }
-        Ok(())
+    pub(super) fn layout_matches(&self, names: &[String]) -> bool {
+        names
+            .iter()
+            .filter(|name| part_base(name) == Some(self.key.as_str()))
+            .count()
+            == self.parts.len().saturating_sub(1)
     }
 }
 
@@ -224,21 +303,49 @@ pub(super) async fn read_manifest(
         .transpose()
 }
 
+// Для обеих копий пересчитываем один и тот же индекс. В памяти находится
+// только текущая часть. Публикация индекса возможна после проверки обеих копий.
 pub(super) async fn read_verified(
     store: &dyn HistoryStorage,
-    key: &str,
     expected: &JournalManifest,
-) -> Result<Vec<u8>, StorageError> {
-    let bytes = read_data(store, key, expected.stored_bytes)
-        .await?
-        .ok_or(StorageError::Integrity)?;
-    let check = expected.clone();
-    tokio::task::spawn_blocking(move || {
-        check.verify(&bytes)?;
-        Ok(bytes)
-    })
-    .await
-    .map_err(std::io::Error::other)?
+    copy_to: Option<&dyn HistoryStorage>,
+) -> Result<bool, StorageError> {
+    let mut scan = Scan::default();
+    let mut created = false;
+    for index in 0..expected.parts.len().max(1) {
+        let part = expected.parts.get(index);
+        let key = part_key(&expected.key, index);
+        let size = part.map_or(expected.stored_bytes, |p| p.stored_bytes);
+        let bytes = read_data(store, &key, size)
+            .await?
+            .ok_or(StorageError::Integrity)?;
+        let base = expected.key.clone();
+        let (updated, bytes) = tokio::task::spawn_blocking(move || {
+            scan.push(&base, bytes.as_slice(), |_| Ok(()))
+                .map_err(|_| StorageError::Integrity)?;
+            Ok::<_, StorageError>((scan, bytes))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        scan = updated;
+        if part.is_some() && scan.parts.last() != part {
+            return Err(StorageError::Integrity);
+        }
+        if index + 1 == expected.parts.len().max(1)
+            && std::mem::take(&mut scan)
+                .finish(&expected.key)
+                .map_err(|_| StorageError::Integrity)?
+                != *expected
+        {
+            return Err(StorageError::Integrity);
+        }
+        if let Some(remote) = copy_to
+            && remote.metadata(&key).await?.is_none()
+        {
+            created |= remote.create(&key, bytes).await?;
+        }
+    }
+    Ok(created)
 }
 
 pub(crate) fn managed_path(dir: &Path, path: &Path) -> Result<Option<PathBuf>, Error> {
@@ -264,22 +371,99 @@ pub(crate) fn managed_path(dir: &Path, path: &Path) -> Result<Option<PathBuf>, E
     }
 }
 
-fn describe(path: &Path) -> Result<JournalManifest, Error> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.len() > format::MAX_BYTES {
-        return Err(Error::Integrity);
-    }
+fn scan_files(
+    path: &Path,
+    expected: Option<&JournalManifest>,
+    mut consume: impl FnMut(format::Entry) -> Result<(), Error>,
+) -> Result<JournalManifest, Error> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or(Error::Integrity)?;
-    JournalManifest::scan(&format!("live/{name}"), &fs::read(path)?)
+    let key = format!("live/{name}");
+    let mut count = 1;
+    if name.ends_with(SUFFIX) {
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for item in fs::read_dir(dir)? {
+            if part_base(&item?.file_name().to_string_lossy()) == Some(name) {
+                count += 1;
+            }
+        }
+    }
+    if count > format::MAX_PARTS || expected.is_some_and(|m| count != m.parts.len().max(1)) {
+        return Err(Error::Integrity);
+    }
+    let mut scan = Scan::default();
+    for index in 0..count {
+        let file_path = path.with_file_name(part_key(name, index));
+        let meta = match fs::symlink_metadata(&file_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::Integrity),
+            result => result?,
+        };
+        if !meta.is_file() || meta.len() > format::MAX_BYTES - scan.reader.bytes {
+            return Err(Error::Integrity);
+        }
+        let file = File::open(file_path)?;
+        scan.push(&key, BufReader::new(&file), &mut consume)?;
+        if let Some(part) = expected.and_then(|m| m.parts.get(index))
+            && scan.parts.last() != Some(part)
+        {
+            return Err(Error::Integrity);
+        }
+    }
+    let manifest = scan.finish(&key)?;
+    if expected.is_some_and(|m| m != &manifest) {
+        return Err(Error::Integrity);
+    }
+    Ok(manifest)
+}
+
+pub(crate) fn replay(
+    path: &Path,
+    consume: impl FnMut(format::Entry) -> Result<(), Error>,
+) -> Result<(u64, String, String), Error> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(Error::Integrity)?;
+    let index = path.with_extension("manifest");
+    let expected = if name.ends_with(SUFFIX) && index.try_exists()? {
+        let meta = fs::symlink_metadata(&index)?;
+        if !meta.is_file() || meta.len() > MAX_MANIFEST {
+            return Err(Error::Integrity);
+        }
+        Some(JournalManifest::parse(
+            &fs::read(index)?,
+            &format!("live/{name}"),
+        )?)
+    } else {
+        None
+    };
+    let manifest = scan_files(path, expected.as_ref(), consume)?;
+    if manifest.version == 2 && expected.is_none() {
+        return Err(Error::Integrity);
+    }
+    Ok((
+        manifest.records,
+        manifest.chain_sha256,
+        manifest.profile_sha256,
+    ))
 }
 
 fn publish(path: &Path, manifest: &JournalManifest) -> Result<(), Error> {
     let dir = path.parent().ok_or(Error::Integrity)?;
     let target = path.with_extension("manifest");
-    File::open(path)?.sync_all()?;
+    for index in 0..manifest.parts.len().max(1) {
+        let file = if index == 0 {
+            path.to_owned()
+        } else {
+            path.with_added_extension(format!("{index:06}"))
+        };
+        File::open(file)?.sync_all()?;
+    }
     let bytes = serde_json::to_vec(manifest)?;
     if bytes.len() as u64 > MAX_MANIFEST {
         return Err(Error::Capacity);
@@ -293,7 +477,7 @@ fn publish(path: &Path, manifest: &JournalManifest) -> Result<(), Error> {
 }
 
 pub(crate) fn close(path: &Path) -> Result<(), Error> {
-    publish(path, &describe(path)?)
+    publish(path, &scan_files(path, None, |_| Ok(()))?)
 }
 
 pub(crate) fn recover(dir: &Path) -> Result<(), Error> {
@@ -308,7 +492,7 @@ pub(crate) fn recover(dir: &Path) -> Result<(), Error> {
         {
             continue;
         }
-        match describe(&path) {
+        match scan_files(&path, None, |_| Ok(())) {
             Ok(manifest) => publish(&path, &manifest)?,
             Err(Error::Integrity | Error::Json(_) | Error::Capacity) => {
                 mark_unfinished_journal(&path)?

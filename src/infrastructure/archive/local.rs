@@ -132,6 +132,7 @@ impl HistoryStorage for Local {
                             || key.ends_with(".zst")
                             || key.ends_with(".gap")
                             || key.ends_with(".part")
+                            || super::journal_catalog::part_base(&key).is_some()
                             || key.ends_with(super::journal_catalog::SUFFIX)
                             || key.ends_with(super::journal_catalog::MANIFEST_SUFFIX))
                     {

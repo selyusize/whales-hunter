@@ -436,3 +436,34 @@ fn journal_replays_trade_reconnect_without_old_windows() -> Result<(), Box<dyn s
     );
     Ok(())
 }
+
+#[test]
+fn rotation_keeps_the_total_budget_and_never_splits_a_line()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("budget.control.ndjson");
+    let origin = Instant::now();
+    let mut writer = JournalWriter::create_rotating(&path, vec![], 2500, 1024, origin)?;
+    let listener = IngestListener::new(Arc::new(IngestHandler::default()));
+    for id in 0..10 {
+        let input = FeedInput::Begin {
+            key: profile().flow.key,
+            session_id: Uuid::from_u128(id),
+        };
+        if let Err(error) = journal_input(&mut writer, &listener, input) {
+            assert!(matches!(error, whales::Error::Capacity));
+            break;
+        }
+    }
+    assert!(writer.finish().is_err());
+    assert!(path.with_added_extension("000001").exists());
+    let mut total = 0;
+    for file in std::fs::read_dir(dir.path())? {
+        let bytes = std::fs::read(file?.path())?;
+        assert!(bytes.len() <= 1024 && bytes.ends_with(b"\n"));
+        total += bytes.len();
+    }
+    assert!((1025..=2500).contains(&total));
+    assert!(replay_research(path).is_err());
+    Ok(())
+}

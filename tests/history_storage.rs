@@ -685,3 +685,113 @@ async fn journal_catalog_recovers_closed_and_exposes_incomplete_control() -> Res
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn rotated_control_is_one_verified_history_item() -> Result {
+    use std::{sync::Arc, time::Instant};
+    use whales::{
+        FeedInput, IngestHandler, IngestListener, InstrumentKey, JournalWriter, MarketKind,
+        MarketVenue, journal_input, replay_research,
+    };
+    let source = tempfile::tempdir()?;
+    let live = source.path().join("live");
+    fs::create_dir(&live)?;
+    let path = live.join("split.control.ndjson");
+    let manifest = path.with_extension("manifest");
+    let key = "live/split.control.ndjson";
+    let target = tempfile::tempdir()?;
+    fs::create_dir(target.path().join("live"))?;
+    let local = Local::new(source.path().into());
+    let remote = Remote {
+        files: Local::new(target.path().into()),
+        interrupt: AtomicBool::new(true),
+    };
+    let sync = HistorySync::new(&local, &remote, "rotated");
+    let mut writer = JournalWriter::create_rotating(&path, vec![], 50000, 1024, Instant::now())?;
+    let listener = IngestListener::new(Arc::new(IngestHandler::default()));
+    for id in 0..10 {
+        journal_input(
+            &mut writer,
+            &listener,
+            FeedInput::Begin {
+                key: InstrumentKey {
+                    venue: MarketVenue::Bybit,
+                    market: MarketKind::LinearPerpetual,
+                    symbol: "BTCUSDT".into(),
+                },
+                session_id: uuid::Uuid::from_u128(id),
+            },
+        )?;
+    }
+    let report = sync.sync_pending().await?;
+    assert_eq!(report.open_journals, [key]);
+    assert!(remote.list().await?.is_empty());
+    let mut total = 0;
+    for name in local.list().await? {
+        total += local.metadata(&name).await?.ok_or("metadata")?.size;
+    }
+    assert_eq!(report.pending_bytes, total);
+    writer.finish()?;
+    drop(writer);
+    let bytes = fs::read(&manifest)?;
+    let mut index: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(index["version"], 2);
+    let replay = replay_research(path.clone())?;
+    assert_eq!(replay.records, 10);
+    assert_eq!(index["chain_sha256"], replay.final_sha256);
+    let report = sync.sync_pending().await?;
+    assert_eq!(report.pending, [key]);
+    assert!(remote.read("live/split.control.manifest").await?.is_none());
+    assert_eq!(
+        remote.list().await?.len(),
+        index["parts"].as_array().ok_or("parts")?.len()
+    );
+    assert_eq!(sync.sync_pending().await?.matched, [key]);
+    let remote_path = target.path().join(key);
+    assert_eq!(
+        replay_research(remote_path.clone())?.final_sha256,
+        replay.final_sha256
+    );
+    let middle = path.with_added_extension("000001");
+    let other = path.with_added_extension("000002");
+    let original = fs::read(&middle)?;
+    fs::remove_file(&middle)?;
+    assert!(replay_research(path.clone()).is_err());
+    assert_eq!(sync.sync_pending().await?.conflicts, [key]);
+    fs::write(&middle, fs::read(&other)?)?;
+    assert!(replay_research(path.clone()).is_err());
+    fs::write(&middle, &original[..original.len() - 1])?;
+    assert!(replay_research(path.clone()).is_err());
+    fs::write(&middle, &original)?;
+    index["parts"].as_array_mut().ok_or("parts")?.swap(1, 2);
+    fs::write(&manifest, serde_json::to_vec(&index)?)?;
+    assert!(replay_research(path.clone()).is_err());
+    let mut index: Value = serde_json::from_slice(&bytes)?;
+    index["sessions"][0]["inputs"] = 42.into();
+    fs::write(&manifest, serde_json::to_vec(&index)?)?;
+    assert!(replay_research(path.clone()).is_err());
+    fs::remove_file(&manifest)?;
+    assert!(replay_research(path.clone()).is_err());
+
+    let mut cmd = cli();
+    let idle = std::net::TcpListener::bind("127.0.0.1:0")?;
+    for venue in ["BYBIT", "BINANCE", "COINBASE", "HYPERLIQUID"] {
+        cmd.env(
+            format!("WHALES_{venue}"),
+            format!("ws://{}", idle.local_addr()?),
+        );
+    }
+    cmd.env("WHALES_LIVE", &live)
+        .env("WHALES_RUN_SECONDS", "0")
+        .env("WHALES_HEALTH_FILE", source.path().join("health"));
+    assert!(cmd.output()?.status.success());
+    assert_eq!(fs::read(&manifest)?, bytes);
+    fs::remove_file(&manifest)?;
+    fs::remove_file(&middle)?;
+    assert!(cmd.output()?.status.success());
+    assert!(!manifest.exists());
+    assert!(path.with_extension("gap").exists());
+    assert!(other.exists());
+    assert_eq!(replay_research(remote_path)?.records, 10);
+    Ok(())
+}
