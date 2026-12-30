@@ -3,7 +3,7 @@ mod config;
 mod infrastructure;
 
 pub use bootstrap::run;
-pub use config::{RecorderConfig, Venue};
+pub use config::{RecorderConfig, Venue, health_path};
 pub use infrastructure::{archive::reader::read_segment, bybit::socket::record};
 
 #[derive(Debug, thiserror::Error)]

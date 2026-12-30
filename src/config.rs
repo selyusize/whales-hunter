@@ -2,7 +2,7 @@ use crate::Error;
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 use tokio::sync::watch;
 
@@ -33,6 +33,7 @@ pub struct RecorderConfig {
     pub shutdown: watch::Receiver<bool>,
     pub ready: Arc<AtomicBool>,
     pub budget: u64,
+    pub(crate) archive_gate: Arc<Mutex<()>>,
 }
 
 impl RecorderConfig {
@@ -49,6 +50,7 @@ impl RecorderConfig {
             shutdown,
             ready: Arc::new(AtomicBool::new(false)),
             budget: 150_000_000_000,
+            archive_gate: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -82,4 +84,10 @@ pub(crate) fn load() -> Result<Settings, Error> {
         }
     }
     Ok(settings)
+}
+
+pub fn health_path() -> PathBuf {
+    std::env::var_os("WHALES_HEALTH_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/whales.health"))
 }

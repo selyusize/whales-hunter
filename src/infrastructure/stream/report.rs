@@ -55,10 +55,15 @@ impl Report {
             row.lag_count += 1;
             row.max_lag = Some(row.max_lag.map_or(lag, |max| max.max(lag)));
         }
+        self.periodic(writer)?;
+        Ok(true)
+    }
+
+    pub fn periodic(&mut self, writer: &Writer) -> Result<(), Error> {
         if Instant::now() >= self.next {
             self.print(writer)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     pub fn print(&mut self, writer: &Writer) -> Result<(), Error> {
@@ -75,7 +80,8 @@ impl Report {
             tracing::info!(venue=%self.venue,channel,elapsed_seconds=self.started.elapsed().as_secs(),frames=row.frames,bytes=row.bytes,
                 lag_samples=row.lag_count,mean_lag_ms=?row.lag_sum.checked_div(i128::from(row.lag_count)),max_lag_ms=?row.max_lag,gaps=self.gaps,"Сводка записи");
         }
-        self.next += Duration::from_secs(86400);
+        let elapsed = self.started.elapsed().as_secs();
+        self.next = self.started + Duration::from_secs((elapsed / 86400 + 1) * 86400);
         Ok(())
     }
 }

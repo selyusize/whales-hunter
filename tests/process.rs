@@ -1,0 +1,166 @@
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use std::{collections::BTreeMap, fs::File, process::Command, time::Duration};
+use tokio::{net::TcpListener, time::timeout};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+use whales::read_segment;
+
+#[tokio::test]
+async fn records_four_venues_until_sigterm() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let live = dir.path().join("live");
+    std::fs::create_dir(&live)?;
+    let health = dir.path().join("health");
+    let log = dir.path().join("recorder.log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_whales"));
+    child
+        .env_clear()
+        .env("WHALES_LIVE", &live)
+        .env("WHALES_HEALTH_FILE", &health)
+        .env("WHALES_RUN_SECONDS", "15")
+        .env("WHALES_BUDGET_GB", "2")
+        .stdout(File::create(&log)?);
+    let mut servers = Vec::new();
+    let mut expected = BTreeMap::new();
+
+    for (venue, subscriptions, frames) in [
+        (
+            "bybit",
+            1,
+            vec![
+                r#"{"op":"subscribe","success":true,"req_id":"1"}"#,
+                r#"{"topic":"publicTrade.BTCUSDT","ts":1700000000000,"data":[]}"#,
+                include_str!("fixtures/book.json"),
+                include_str!("fixtures/ticker.json"),
+                include_str!("fixtures/liquidation.json"),
+            ],
+        ),
+        (
+            "binance",
+            1,
+            vec![
+                r#"{"id":1,"result":null}"#,
+                r#"{"e":"aggTrade","s":"BTCUSDT","E":1700000000000,"a":4,"p":"100","q":"0.02","m":false}"#,
+            ],
+        ),
+        (
+            "coinbase",
+            1,
+            vec![
+                include_str!("fixtures/coinbase-ack.json"),
+                r#"{"type":"match","product_id":"BTC-USD","time":"2026-12-30T00:00:00Z"}"#,
+                r#"{"type":"snapshot","product_id":"ETH-USD","bids":[],"asks":[]}"#,
+                r#"{"type":"heartbeat","product_id":"ETH-USD","time":"2026-12-30T00:00:00Z"}"#,
+            ],
+        ),
+        (
+            "hyperliquid",
+            2,
+            vec![
+                include_str!("fixtures/hyperliquid-ack.json"),
+                r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"trades","coin":"ETH"}}}"#,
+                r#"{"channel":"trades","data":[{"coin":"BTC","time":1700000000000,"tid":1,"px":"100","sz":"0.02"}]}"#,
+            ],
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        child.env(
+            format!("WHALES_{}", venue.to_uppercase()),
+            format!("ws://{}", listener.local_addr()?),
+        );
+        expected.insert(venue.to_owned(), frames.clone());
+        servers.push(tokio::spawn(async move {
+            let (stream, _) = timeout(Duration::from_secs(8), listener.accept()).await??;
+            let mut socket = accept_async(stream).await?;
+            for _ in 0..subscriptions {
+                let request = socket.next().await.ok_or("нет подписки")??;
+                let value: Value = serde_json::from_str(request.to_text()?)?;
+                assert!(!value.to_string().contains("auth"));
+            }
+            for frame in frames {
+                socket.send(Message::text(frame)).await?;
+            }
+            while let Some(message) = socket.next().await {
+                if matches!(message?, Message::Close(_)) {
+                    break;
+                }
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        }));
+    }
+
+    let mut child = child.spawn()?;
+    let ready = timeout(Duration::from_secs(8), async {
+        loop {
+            if std::fs::read_to_string(&health).is_ok_and(|value| value == "ready") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    let status = tokio::task::spawn_blocking(move || child.wait()).await??;
+    assert!(sent.success());
+    assert!(status.success());
+    ready?;
+    assert_eq!(std::fs::read_to_string(&health)?, "stopped");
+    for server in servers {
+        timeout(Duration::from_secs(3), server)
+            .await??
+            .map_err(|error| error.to_string())?;
+    }
+
+    let mut actual = BTreeMap::new();
+    for entry in std::fs::read_dir(&live)? {
+        let path = entry?.path();
+        assert!(
+            !path
+                .extension()
+                .is_some_and(|ext| ext == "part" || ext == "tmp")
+        );
+        if path.extension().is_some_and(|ext| ext == "zst") {
+            let frames = read_segment(&path)?;
+            let venue = frames.first().ok_or("пустой сегмент")?.venue.to_string();
+            let payloads = frames
+                .into_iter()
+                .map(|frame| frame.payload)
+                .collect::<Vec<_>>();
+            assert!(actual.insert(venue, payloads).is_none());
+            let manifest: Value =
+                serde_json::from_reader(File::open(path.with_extension("json"))?)?;
+            assert_eq!(manifest["end"], "shutdown");
+        }
+    }
+    assert_eq!(
+        actual,
+        expected
+            .into_iter()
+            .map(|(venue, frames)| {
+                (
+                    venue,
+                    frames.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    );
+
+    let logs = std::fs::read_to_string(log)?;
+    for line in logs.lines() {
+        let _: Value = serde_json::from_str(line)?;
+    }
+    let channels = logs
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value["fields"]["message"] == "Сводка записи")
+        .collect::<Vec<_>>();
+    assert_eq!(channels.len(), 9);
+    assert!(
+        channels
+            .iter()
+            .all(|value| value["fields"]["frames"] == 1 && value["fields"]["gaps"] == 0)
+    );
+    Ok(())
+}

@@ -9,8 +9,9 @@ async fn main() -> Result<(), whales::Error> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("health") {
-        if std::fs::read_to_string("/tmp/whales.health")? == "ready"
-            && std::fs::metadata("/tmp/whales.health")?
+        let path = whales::health_path();
+        if std::fs::read_to_string(&path)? == "ready"
+            && std::fs::metadata(&path)?
                 .modified()?
                 .elapsed()
                 .is_ok_and(|age| age.as_secs() < 5)

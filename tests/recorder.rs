@@ -206,6 +206,7 @@ fn record_only_has_no_trading_credentials() -> Result<(), Box<dyn std::error::Er
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_whales"))
         .env_clear()
         .env("WHALES_LIVE", dir.path())
+        .env("WHALES_HEALTH_FILE", dir.path().join("health"))
         .env("WHALES_BYBIT", &endpoint)
         .env("WHALES_BINANCE", &endpoint)
         .env("WHALES_COINBASE", &endpoint)
@@ -218,5 +219,48 @@ fn record_only_has_no_trading_credentials() -> Result<(), Box<dyn std::error::Er
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("connecting"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn coinbase_rejects_unsubscribed_product() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let (stop, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Coinbase,
+        format!("ws://{}", server.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let ready = config.ready.clone();
+    let task = tokio::spawn(record(config));
+    let mut socket = accept_async(server.accept().await?.0).await?;
+    socket.next().await.ok_or("нет подписки")??;
+    socket
+        .send(Message::text(include_str!("fixtures/coinbase-ack.json")))
+        .await?;
+    timeout(Duration::from_secs(2), async {
+        while !ready.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let unexpected = r#"{"type":"match","product_id":"SOL-USD","time":"2026-12-30T00:00:00Z"}"#;
+    socket.send(Message::text(unexpected)).await?;
+    let disconnected = timeout(Duration::from_secs(2), socket.next()).await;
+    stop.send(true)?;
+    task.await??;
+    assert!(
+        disconnected.is_ok(),
+        "Неподписанный инструмент не должен приниматься"
+    );
+    let path = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "zst"))
+        .ok_or("нет сегмента")?;
+    let frames = read_segment(&path)?;
+    assert_eq!(frames.last().ok_or("нет кадра")?.payload, unexpected);
     Ok(())
 }

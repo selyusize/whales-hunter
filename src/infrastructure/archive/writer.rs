@@ -5,12 +5,14 @@ use std::{
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
     path::PathBuf,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
+const SEGMENT_RESERVATION: u64 = MAX_BYTES + 512 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RawFrame {
@@ -49,20 +51,25 @@ pub(crate) struct Writer {
     pub dir: PathBuf,
     pub budget: u64,
     segment: Option<Segment>,
+    archive_gate: Arc<Mutex<()>>,
 }
 
 impl Writer {
-    pub fn new(dir: PathBuf, budget: u64) -> Self {
+    pub fn new(dir: PathBuf, budget: u64, archive_gate: Arc<Mutex<()>>) -> Self {
         Self {
             dir,
             budget,
             segment: None,
+            archive_gate,
         }
     }
 
     pub fn append(&mut self, frame: &RawFrame) -> Result<Offset, Error> {
         let mut line = serde_json::to_vec(frame)?;
         line.push(b'\n');
+        if line.len() as u64 > MAX_BYTES {
+            return Err(Error::Capacity);
+        }
         if self.segment.as_ref().is_some_and(|s| {
             s.started.elapsed() >= Duration::from_secs(3600)
                 || s.bytes + line.len() as u64 > MAX_BYTES
@@ -70,16 +77,27 @@ impl Writer {
             self.close("rotation")?;
         }
         if self.segment.is_none() {
+            let _guard = self.archive_gate.lock().map_err(|_| Error::Integrity)?;
             let disk = nix::sys::statvfs::statvfs(&self.dir)?;
             let mut used = 0u64;
+            let mut reserved = 0u64;
             for entry in walkdir::WalkDir::new(&self.dir) {
                 let entry = entry?;
                 if entry.file_type().is_file() {
-                    used = used.saturating_add(entry.metadata()?.len());
+                    let bytes = entry.metadata()?.len();
+                    used = used.saturating_add(bytes);
+                    if entry.path().extension().is_some_and(|ext| ext == "part")
+                        && !entry.path().with_extension("gap").exists()
+                    {
+                        reserved =
+                            reserved.saturating_add(SEGMENT_RESERVATION.saturating_sub(bytes));
+                    }
                 }
             }
-            if u64::from(disk.blocks_available()) * disk.fragment_size() < MAX_BYTES
-                || self.budget.saturating_sub(used) < MAX_BYTES
+            let required = reserved.saturating_add(SEGMENT_RESERVATION);
+            if u128::from(disk.blocks_available()) * u128::from(disk.fragment_size())
+                < u128::from(required)
+                || self.budget.saturating_sub(used) < required
             {
                 return Err(Error::Capacity);
             }
@@ -113,6 +131,7 @@ impl Writer {
 
     pub fn close(&mut self, reason: &str) -> Result<(), Error> {
         if let Some(segment) = self.segment.take() {
+            let _guard = self.archive_gate.lock().map_err(|_| Error::Integrity)?;
             let mut out = segment.encoder.finish()?;
             out.flush()?;
             out.get_ref().sync_all()?;
@@ -135,7 +154,40 @@ impl Writer {
                 segment.path.with_extension("tmp"),
                 segment.path.with_extension("json"),
             )?;
+            File::open(&self.dir)?.sync_all()?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_segments_reserve_capacity() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let frame = RawFrame {
+            venue: Venue::Bybit,
+            session_id: Uuid::new_v4(),
+            sequence: 1,
+            received_at: OffsetDateTime::now_utc(),
+            adapter_version: "test".into(),
+            payload: "{}".into(),
+        };
+        let gate = Arc::new(Mutex::new(()));
+        let mut first = Writer::new(dir.path().into(), MAX_BYTES + 1024 * 1024, gate.clone());
+        let mut second = Writer::new(dir.path().into(), MAX_BYTES + 1024 * 1024, gate);
+        first.append(&frame)?;
+        let other = RawFrame {
+            venue: Venue::Binance,
+            session_id: Uuid::new_v4(),
+            ..frame
+        };
+        assert!(matches!(second.append(&other), Err(Error::Capacity)));
+        first.close("shutdown")?;
+        second.append(&other)?;
+        second.close("shutdown")?;
         Ok(())
     }
 }

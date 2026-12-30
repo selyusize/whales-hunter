@@ -40,7 +40,11 @@ pub(crate) async fn run(mut config: RecorderConfig) -> Result<(), Error> {
     };
     let mut report = report::Report::new(venue, &protocol.channels);
     let mut retries = 0;
-    let mut writer = Writer::new(config.dir.clone(), config.budget);
+    let mut writer = Writer::new(
+        config.dir.clone(),
+        config.budget,
+        config.archive_gate.clone(),
+    );
     while !*config.shutdown.borrow() {
         let session_id = Uuid::new_v4();
         tracing::info!(%venue,%session_id,state="connecting","Подключение публичного потока");
@@ -76,15 +80,18 @@ pub(crate) async fn run(mut config: RecorderConfig) -> Result<(), Error> {
         let (reason, sequence) =
             session::receive(&mut config, &protocol, session_id, tx, status).await;
         (writer, report) = worker.await??;
-        writer = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+        let span = tracing::Span::current();
+        (writer, report) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+            let _guard = span.enter();
             writer.close(reason)?;
-            Ok(writer)
+            if reason != "shutdown" {
+                report.gaps += 1;
+                tracing::warn!(%venue,%session_id,reason,sequence,gaps=report.gaps,state="degraded","Разрыв потока");
+            }
+            report.periodic(&writer)?;
+            Ok((writer, report))
         })
         .await??;
-        if reason != "shutdown" {
-            report.gaps += 1;
-            tracing::warn!(%venue,%session_id,reason,sequence,gaps=report.gaps,state="degraded","Разрыв потока");
-        }
         if *config.shutdown.borrow() {
             break;
         }
@@ -99,6 +106,11 @@ pub(crate) async fn run(mut config: RecorderConfig) -> Result<(), Error> {
             _=tokio::time::sleep(delay)=>{}
         }
     }
-    report.print(&writer)?;
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let _guard = span.enter();
+        report.print(&writer)
+    })
+    .await??;
     Ok(())
 }

@@ -27,6 +27,9 @@ pub(crate) fn protocol() -> Protocol {
                 }
                 return Event::Ack(3);
             }
+            if !matches!(v["product_id"].as_str(), Some("BTC-USD" | "ETH-USD")) {
+                return Event::Rejected;
+            }
             let channel = match v["type"].as_str() {
                 Some("match" | "last_match") => "matches",
                 Some("l2update" | "snapshot") => "level2_batch",

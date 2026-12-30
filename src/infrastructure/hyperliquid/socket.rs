@@ -20,13 +20,19 @@ pub(crate) fn protocol() -> Protocol {
                 }
             }
             Some("pong") => Event::Pong,
-            Some("trades") => Event::Data(
-                "trades",
-                v["data"]
-                    .as_array()
-                    .and_then(|rows| rows.last())
-                    .and_then(|row| row["time"].as_i64()),
-            ),
+            Some("trades") => {
+                let Some(rows) = v["data"].as_array() else {
+                    return Event::Rejected;
+                };
+                if rows.is_empty()
+                    || rows
+                        .iter()
+                        .any(|row| !matches!(row["coin"].as_str(), Some("BTC" | "ETH")))
+                {
+                    return Event::Rejected;
+                }
+                Event::Data("trades", rows.last().and_then(|row| row["time"].as_i64()))
+            }
             _ => Event::Rejected,
         },
     }

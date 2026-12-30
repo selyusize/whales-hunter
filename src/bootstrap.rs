@@ -1,5 +1,10 @@
 use crate::{Error, RecorderConfig, Venue, config, infrastructure};
-use std::{fs::File, path::PathBuf, sync::atomic::Ordering, time::Duration};
+use std::{
+    fs::File,
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::Ordering},
+    time::Duration,
+};
 use tokio::{sync::watch, task::JoinSet};
 use tracing::Instrument;
 
@@ -30,6 +35,9 @@ pub async fn run() -> Result<(), Error> {
             File::create(path.with_extension("gap"))?.sync_all()?;
         }
     }
+    let health = config::health_path();
+    tokio::fs::write(&health, "connecting").await?;
+    let archive_gate = Arc::new(Mutex::new(()));
     let (stop, shutdown) = watch::channel(false);
     let mut tasks = JoinSet::new();
     let mut states = Vec::new();
@@ -42,6 +50,7 @@ pub async fn run() -> Result<(), Error> {
     ] {
         let mut config = RecorderConfig::new(venue, endpoint, dir.clone(), shutdown.clone());
         config.budget = budget;
+        config.archive_gate = archive_gate.clone();
         states.push(config.ready.clone());
         if matches!(venue, Venue::Bybit) {
             tasks.spawn(infrastructure::bybit::socket::record(config).in_current_span());
@@ -61,7 +70,7 @@ pub async fn run() -> Result<(), Error> {
             Some(result)=tasks.join_next()=>{outcome=result.map_err(Error::from).and_then(|value|value);break;}
             _=timer.tick()=>{
                 let ready=states.iter().all(|s|s.load(Ordering::Acquire));
-                if let Err(error)=tokio::fs::write("/tmp/whales.health",if ready {"ready"}else{"connecting"}).await {
+                if let Err(error)=tokio::fs::write(&health,if ready {"ready"}else{"connecting"}).await {
                     outcome=Err(error.into());
                     break;
                 }
@@ -69,6 +78,9 @@ pub async fn run() -> Result<(), Error> {
         }
     }
     stop.send_replace(true);
+    if let Err(error) = tokio::fs::write(&health, "stopped").await {
+        outcome = outcome.and(Err(error.into()));
+    }
     while let Some(result) = tasks.join_next().await {
         let finished = result.map_err(Error::from).and_then(|value| value);
         outcome = outcome.and(finished);
