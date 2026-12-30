@@ -7,6 +7,7 @@ use crate::{
         service::{baseline, pilot, sliding},
     },
 };
+use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 
 pub struct Handler<'a> {
@@ -25,7 +26,7 @@ impl<'a> Handler<'a> {
         let mut days = Vec::new();
         let mut pilots = Vec::new();
         let mut window_comparisons = Vec::new();
-        let mut sliding_history = HashMap::new();
+
         let mut history = HashMap::new();
         for path in command.archives {
             let mut ids = HashSet::new();
@@ -51,35 +52,62 @@ impl<'a> Handler<'a> {
                 return Err(Error::Config(format!("Повтор архива {symbol} {date}")));
             }
             let yesterday = date.previous_day().ok_or(Error::Integrity)?;
-            let previous = history.get(&(symbol.clone(), yesterday)).copied();
-            let summary = pilot::summarize(&mut seconds, previous)?;
-            let thresholds = [
-                baseline::percentile(seconds.iter().map(|second| second.largest).collect())?,
-                baseline::percentile(seconds.iter().map(|second| second.net().abs()).collect())?,
-            ];
-            history.insert((symbol.clone(), date), thresholds);
-            let metrics = sliding::windows(&buckets)?;
-            let sliding_thresholds = [
-                baseline::percentile(metrics.iter().map(|window| window.largest).collect())?,
-                baseline::percentile(metrics.iter().map(|window| window.net.abs()).collect())?,
-            ];
-            if let (Some(fixed), Some(sliding)) = (
-                previous,
-                sliding_history.get(&(symbol.clone(), yesterday)).copied(),
-            ) {
+            let verified = archive.covered_seconds.is_some();
+            let previous =
+                history
+                    .get(&(symbol.clone(), yesterday))
+                    .copied()
+                    .filter(|(fixed, sliding)| {
+                        !verified || *fixed != [Decimal::ZERO; 2] || *sliding != [Decimal::ZERO; 2]
+                    });
+            let pilot_thresholds = previous
+                .map(|(fixed, _)| fixed)
+                .filter(|fixed| !verified || *fixed != [Decimal::ZERO; 2]);
+            // Без манифеста сохраняем расчёт исторического пилота. У него нет
+            // подтверждённых окон, даже если исходный файл распакован без ошибок.
+            let known = archive
+                .covered_seconds
+                .unwrap_or_else(|| vec![true; 86_400]);
+            if known.len() != seconds.len() {
+                return Err(Error::Integrity);
+            }
+            let summary = pilot::summarize(&mut seconds, pilot_thresholds, &known)?;
+            let fixed_windows =
+                seconds
+                    .iter()
+                    .zip(&known)
+                    .map(|(second, &known)| sliding::Metrics {
+                        known,
+                        largest: second.largest,
+                        net: second.net(),
+                    });
+            let metrics = sliding::windows(&buckets, &known)?;
+            let (fixed_baseline, fixed_thresholds) = baseline::window_thresholds(
+                fixed_windows
+                    .clone()
+                    .filter(|w| w.known)
+                    .map(|w| (w.largest, w.net)),
+                seconds.len(),
+                verified,
+            )?;
+            let (sliding_baseline, sliding_thresholds) = baseline::window_thresholds(
+                metrics
+                    .iter()
+                    .filter(|w| w.known)
+                    .map(|w| (w.largest, w.net)),
+                metrics.len(),
+                verified,
+            )?;
+            history.insert(
+                (symbol.clone(), date),
+                (fixed_thresholds, sliding_thresholds),
+            );
+            if let Some((fixed, sliding)) = previous {
                 window_comparisons.push(WindowComparison {
                     symbol: symbol.clone(),
                     date: date.to_string(),
                     trained_on: yesterday.to_string(),
-                    fixed: sliding::compare(
-                        seconds.iter().map(|second| sliding::Metrics {
-                            largest: second.largest,
-                            net: second.net(),
-                        }),
-                        1000,
-                        fixed,
-                        pilot::COOLDOWN * 1000,
-                    ),
+                    fixed: sliding::compare(fixed_windows, 1000, fixed, pilot::COOLDOWN * 1000),
                     sliding: sliding::compare(
                         metrics.into_iter(),
                         100,
@@ -89,7 +117,7 @@ impl<'a> Handler<'a> {
                     late_trades: None,
                 });
             }
-            sliding_history.insert((symbol.clone(), date), sliding_thresholds);
+
             if let Some(outcomes) = summary.outcomes {
                 pilots.push(Pilot {
                     symbol: symbol.clone(),
@@ -103,6 +131,9 @@ impl<'a> Handler<'a> {
                 date: date.to_string(),
                 sha256: archive.sha256,
                 rows: amounts.len(),
+                unknown_seconds: seconds.len() - fixed_baseline.covered_windows,
+                fixed_baseline,
+                sliding_baseline,
                 p999_trade: baseline::percentile(amounts)?,
                 large_trades,
                 qualifying_seconds: summary.qualifying,
@@ -111,7 +142,9 @@ impl<'a> Handler<'a> {
         }
         Ok(Report {
             missing: ["received_at", "BT", "orderbook"],
-            coverage_proven: false,
+            coverage_proven: days.iter().all(|day| day.unknown_seconds == 0),
+            coverage_manifest_sha256: command.coverage_manifest_sha256,
+            live_profile_ready: false,
             parameters: Parameters {
                 large_usdt: pilot::LARGE,
                 dominance_percent: 80,

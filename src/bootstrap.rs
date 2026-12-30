@@ -495,8 +495,23 @@ pub fn replay(input: crate::ReplayInput) -> Result<crate::ReplayReport, Error> {
 }
 
 pub fn replay_csv(archives: Vec<PathBuf>) -> Result<crate::CsvReport, Error> {
+    replay_csv_with_coverage(archives, None)
+}
+
+pub fn replay_csv_with_coverage(
+    archives: Vec<PathBuf>,
+    manifest: Option<(PathBuf, String)>,
+) -> Result<crate::CsvReport, Error> {
     use crate::observation::command::replay_csv::{command::Command, handler::Handler};
-    Handler::new(&infrastructure::bybit::trades_csv::BybitCsv).handle(Command { archives })
+    use infrastructure::bybit::{csv_coverage::Coverage, trades_csv::BybitCsv};
+    let coverage = manifest
+        .as_ref()
+        .map(|(path, pin)| Coverage::load(path, pin, archives.len()))
+        .transpose()?;
+    Handler::new(&BybitCsv(coverage)).handle(Command {
+        archives,
+        coverage_manifest_sha256: manifest.map(|(_, pin)| pin),
+    })
 }
 
 fn storage(settings: config::Storage) -> Result<History, Error> {

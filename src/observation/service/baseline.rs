@@ -91,3 +91,34 @@ pub fn profile(
             .flatten(),
     })
 }
+
+#[derive(serde::Serialize)]
+pub struct WindowBaseline {
+    pub covered_windows: usize,
+    pub single: Option<Decimal>,
+    pub net: Option<Decimal>,
+}
+
+// Для прежнего пилота без манифеста возвращаем экспериментальные пороги
+// отдельно от порогов, рассчитанных по подтверждённым окнам.
+pub fn window_thresholds(
+    windows: impl Iterator<Item = (Decimal, Decimal)>,
+    expected: usize,
+    verified: bool,
+) -> Result<(WindowBaseline, [Decimal; 2]), Error> {
+    let (single, net): (Vec<_>, Vec<_>) = windows.map(|(a, b)| (a, b.abs())).unzip();
+    let covered_windows = if verified { single.len() } else { 0 };
+    let thresholds = if verified && covered_windows * 100 < expected * 99 {
+        [Decimal::ZERO; 2]
+    } else {
+        [percentile(single)?, percentile(net)?]
+    };
+    Ok((
+        WindowBaseline {
+            covered_windows,
+            single: (verified && thresholds[0] > Decimal::ZERO).then_some(thresholds[0]),
+            net: (verified && thresholds[1] > Decimal::ZERO).then_some(thresholds[1]),
+        },
+        thresholds,
+    ))
+}

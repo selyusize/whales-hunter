@@ -16,7 +16,7 @@ use std::{
 };
 use time::OffsetDateTime;
 
-pub struct BybitCsv;
+pub struct BybitCsv(pub Option<super::csv_coverage::Coverage>);
 
 struct HashedFile<'a> {
     file: File,
@@ -131,10 +131,18 @@ impl TradeArchive for BybitCsv {
             .map_err(|e| invalid(&e.to_string()))?;
         }
         drop(reader);
+        let date = date.ok_or_else(|| bad("нет сделок"))?;
+        let sha256 = hex::encode(digest.finalize());
+        let covered_seconds = self
+            .0
+            .as_ref()
+            .map(|proof| proof.verify(symbol, date, &sha256))
+            .transpose()?;
         Ok(Archive {
             symbol: symbol.into(),
-            date: date.ok_or_else(|| bad("нет сделок"))?,
-            sha256: hex::encode(digest.finalize()),
+            date,
+            sha256,
+            covered_seconds,
         })
     }
 }

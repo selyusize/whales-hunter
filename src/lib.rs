@@ -7,7 +7,8 @@ mod listener;
 mod observation;
 
 pub use bootstrap::{
-    audit_history, list_history, replay, replay_csv, replay_history, run, sync_history,
+    audit_history, list_history, replay, replay_csv, replay_csv_with_coverage, replay_history, run,
+    sync_history,
 };
 pub use config::{RecorderConfig, Venue, health_path};
 pub use event_register::record as record_with_listener;

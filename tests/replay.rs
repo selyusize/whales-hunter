@@ -454,3 +454,158 @@ fn ack_only_segment_and_interleaved_venue_do_not_break_sequence()
     ));
     Ok(())
 }
+
+fn covered_csv(
+    path: &Path,
+    manifest: &Value,
+    archives: &[&Path],
+) -> std::io::Result<std::process::Output> {
+    let bytes = manifest.to_string();
+    std::fs::write(path, &bytes)?;
+    let pin = hex::encode(Sha256::digest(bytes.as_bytes()));
+    let mut args = vec![Path::new("--csv-coverage"), path, Path::new(&pin)];
+    args.extend_from_slice(archives);
+    replay_files(&args)
+}
+
+#[test]
+fn csv_coverage_distinguishes_unknown_seconds_from_empty_windows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let train = dir.path().join("BTCUSDT2026-12-20.csv");
+    let test = dir.path().join("BTCUSDT2026-12-21.csv");
+    let path = dir.path().join("coverage.json");
+    let header = "timestamp,symbol,side,size,price,trdMatchID\n";
+    let mut rows = header.to_string();
+    for i in 0..120 {
+        rows.push_str(&format!("{}.500,BTCUSDT,Buy,1,100,{i}\n", 1797724800 + i));
+    }
+    std::fs::write(&train, &rows)?;
+    let next =
+        format!("{header}1797811260.500,BTCUSDT,Buy,1,500,a\n1797811261.500,BTCUSDT,Buy,1,200,b\n");
+    std::fs::write(&test, &next)?;
+    let plain: Value = serde_json::from_slice(&replay_files(&[&train])?.stdout)?;
+    assert_eq!(plain["days"][0]["unknown_seconds"], 86400);
+    assert_eq!(plain["coverage_proven"], false);
+    assert!(plain["days"][0]["fixed_baseline"]["single"].is_null());
+    let mut manifest = json!({"version":1,"days":[
+        {"symbol":"BTCUSDT","date":"2026-12-20","sha256":hex::encode(Sha256::digest(&rows)),"covered_seconds":[[0,85536]]},
+        {"symbol":"BTCUSDT","date":"2026-12-21","sha256":hex::encode(Sha256::digest(&next)),"covered_seconds":[[0,60],[61,86400]]}
+    ]});
+    let output = covered_csv(&path, &manifest, &[&train, &test])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let day = &report["days"][0];
+    assert_eq!(day["unknown_seconds"], 864);
+    assert_eq!(day["fixed_baseline"]["single"], "100");
+    assert_eq!(day["sliding_baseline"]["covered_windows"], 855351);
+    assert!(day["sliding_baseline"]["single"].is_null()); // 855351 / 863991 < 99%
+    assert_eq!(report["coverage_proven"], false);
+    assert_eq!(report["live_profile_ready"], false);
+    assert_eq!(report["pilots"][0]["single"]["episodes"], 1);
+    assert_eq!(
+        report["window_comparisons"][0]["fixed"]["single"]["first_window_end_ms"],
+        62000
+    );
+    manifest["days"][0]["covered_seconds"] = json!([[0, 85535]]);
+    let below: Value =
+        serde_json::from_slice(&covered_csv(&path, &manifest, &[&train, &test])?.stdout)?;
+    assert!(below["days"][0]["fixed_baseline"]["net"].is_null());
+    assert_eq!(below["pilots"], json!([]));
+    manifest["days"][0]["covered_seconds"] = json!([[0, 86400]]);
+    let full: Value =
+        serde_json::from_slice(&covered_csv(&path, &manifest, &[&train, &test])?.stdout)?;
+    let sliding = &full["window_comparisons"][0]["sliding"]["single"];
+    assert_eq!(sliding["first_window_end_ms"], 62000);
+    assert_eq!(sliding["raw_windows"], 6);
+    assert_eq!(
+        full["days"][1]["sliding_baseline"]["covered_windows"],
+        863972
+    );
+    assert!(full["days"][1]["fixed_baseline"]["single"].is_null());
+    Ok(())
+}
+
+#[test]
+fn csv_coverage_binds_manifest_and_compressed_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    use flate2::{Compression, write::GzEncoder};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("BTCUSDT2026-12-20.csv.gz");
+    let path = dir.path().join("coverage.json");
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    gzip.write_all(CSV.as_bytes())?;
+    let bytes = gzip.finish()?;
+    std::fs::write(&file, &bytes)?;
+    let mut manifest = json!({"version":1,"days":[{"symbol":"BTCUSDT","date":"2026-12-20",
+        "sha256":hex::encode(Sha256::digest(&bytes)), "covered_seconds":[[0,86400]]}]});
+    let output = covered_csv(&path, &manifest, &[&file])?;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["coverage_proven"], true);
+    assert_eq!(report["days"][0]["unknown_seconds"], 0);
+    assert!(
+        !replay_files(&[
+            Path::new("--csv-coverage"),
+            &path,
+            Path::new(&"0".repeat(64)),
+            &file
+        ])?
+        .status
+        .success()
+    );
+    for invalid in [
+        json!([[0, 10], [9, 86400]]),
+        json!([[1, 1]]),
+        json!([[0, 86401]]),
+    ] {
+        let mut bad = manifest.clone();
+        bad["days"][0]["covered_seconds"] = invalid;
+        assert!(!covered_csv(&path, &bad, &[&file])?.status.success());
+    }
+    for (field, value) in [("symbol", "ETHUSDT"), ("date", "2026-12-21")] {
+        let mut bad = manifest.clone();
+        bad["days"][0][field] = value.into();
+        assert!(!covered_csv(&path, &bad, &[&file])?.status.success());
+    }
+    manifest["days"][0]["sha256"] = hex::encode(Sha256::digest(CSV.as_bytes())).into();
+    assert!(!covered_csv(&path, &manifest, &[&file])?.status.success());
+    Ok(())
+}
+
+#[test]
+fn csv_sliding_threshold_survives_zero_fixed_threshold() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let train = dir.path().join("BTCUSDT2026-12-20.csv");
+    let test = dir.path().join("BTCUSDT2026-12-21.csv");
+    let path = dir.path().join("coverage.json");
+    let header = "timestamp,symbol,side,size,price,trdMatchID\n";
+    let mut rows = header.to_string();
+    // 50 непустых секунд, но 50 × 19 непустых скользящих окон.
+    for i in 1..=50 {
+        let ts = 1797724800 + i * 3;
+        for offset in [0, 9] {
+            rows.push_str(&format!("{ts}.{offset},BTCUSDT,Buy,1,100,{i}-{offset}\n"));
+        }
+    }
+    std::fs::write(&train, &rows)?;
+    let next = format!("{header}1797811260.500,BTCUSDT,Buy,1,200,a\n");
+    std::fs::write(&test, &next)?;
+    let manifest = json!({"version":1,"days":[
+        {"symbol":"BTCUSDT","date":"2026-12-20","sha256":hex::encode(Sha256::digest(&rows)),"covered_seconds":[[0,86400]]},
+        {"symbol":"BTCUSDT","date":"2026-12-21","sha256":hex::encode(Sha256::digest(&next)),"covered_seconds":[[0,86400]]}
+    ]});
+    let report: Value =
+        serde_json::from_slice(&covered_csv(&path, &manifest, &[&train, &test])?.stdout)?;
+    assert_eq!(report["pilots"], json!([]));
+    assert!(report["days"][0]["fixed_baseline"]["single"].is_null());
+    assert_eq!(report["days"][0]["sliding_baseline"]["single"], "100");
+    assert_eq!(
+        report["window_comparisons"][0]["sliding"]["single"]["episodes"],
+        1
+    );
+    Ok(())
+}

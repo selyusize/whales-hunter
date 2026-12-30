@@ -34,11 +34,16 @@ pub struct Summary {
 pub fn summarize(
     seconds: &mut [FlowTotals],
     previous: Option<[Decimal; 2]>,
+    known: &[bool],
 ) -> Result<Summary, Error> {
     let mut qualifying = 0;
     let mut missed = 0;
     let mut last = None;
-    for second in seconds.iter_mut() {
+    for (second, &covered) in seconds.iter_mut().zip(known) {
+        if !covered {
+            last = None;
+            continue;
+        }
         last = second.last.or(last);
         second.last = last;
         let dominant = second.buy.max(second.sell);
@@ -62,6 +67,9 @@ pub fn summarize(
         let mut next_single = 0;
         let mut next_net = 0;
         for (j, window) in seconds.windows(HORIZON + 1).enumerate() {
+            if !known[j..=j + HORIZON].iter().all(|v| *v) {
+                continue;
+            }
             let (Some(start), Some(end)) = (window[1].last, window[HORIZON].last) else {
                 continue;
             };

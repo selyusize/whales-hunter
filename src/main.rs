@@ -133,13 +133,21 @@ async fn main() -> Result<(), whales::Error> {
         return Ok(());
     }
     if operation.as_deref() == Some("replay") {
-        let history = std::env::args_os()
-            .nth(2)
-            .is_some_and(|arg| arg == "--history");
-        let segments: Vec<_> = std::env::args_os()
-            .skip(if history { 3 } else { 2 })
-            .map(std::path::PathBuf::from)
-            .collect();
+        let mut args = std::env::args_os().skip(2).peekable();
+        let history = args.next_if(|arg| arg == "--history").is_some();
+        let coverage = if !history && args.next_if(|arg| arg == "--csv-coverage").is_some() {
+            let usage =
+                || whales::Error::Config("replay --csv-coverage MANIFEST SHA256 CSV...".into());
+            let path = args.next().ok_or_else(usage)?;
+            let pin = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .ok_or_else(usage)?;
+            Some((std::path::PathBuf::from(path), pin))
+        } else {
+            None
+        };
+        let segments: Vec<_> = args.map(std::path::PathBuf::from).collect();
         if segments
             .iter()
             .any(|path| path.as_os_str().as_encoded_bytes().starts_with(b"--"))
@@ -151,11 +159,13 @@ async fn main() -> Result<(), whales::Error> {
         if history {
             let report = whales::replay_history(whales::ReplayInput { segments }).await?;
             serde_json::to_writer(std::io::stdout().lock(), &report)?;
-        } else if segments.iter().any(|path| {
-            path.extension()
-                .is_some_and(|ext| ext == "csv" || ext == "gz")
-        }) {
-            let report = whales::replay_csv(segments)?;
+        } else if coverage.is_some()
+            || segments.iter().any(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext == "csv" || ext == "gz")
+            })
+        {
+            let report = whales::replay_csv_with_coverage(segments, coverage)?;
             serde_json::to_writer(std::io::stdout().lock(), &report)?;
         } else {
             let report = whales::replay(whales::ReplayInput { segments })?;

@@ -4,14 +4,23 @@ use serde::Serialize;
 
 #[derive(Clone, Copy)]
 pub struct Metrics {
+    pub known: bool,
     pub largest: Decimal,
     pub net: Decimal,
 }
 
-pub fn windows(buckets: &[FlowTotals]) -> Result<Vec<Metrics>, Error> {
+pub fn windows(buckets: &[FlowTotals], known: &[bool]) -> Result<Vec<Metrics>, Error> {
     buckets
         .windows(10)
-        .map(|window| {
+        .enumerate()
+        .map(|(index, window)| {
+            if !known[index / 10] || !known[index.div_ceil(10)] {
+                return Ok(Metrics {
+                    known: false,
+                    largest: Decimal::ZERO,
+                    net: Decimal::ZERO,
+                });
+            }
             let mut buy = Decimal::ZERO;
             let mut sell = Decimal::ZERO;
             let mut largest = Decimal::ZERO;
@@ -30,7 +39,11 @@ pub fn windows(buckets: &[FlowTotals]) -> Result<Vec<Metrics>, Error> {
                 .checked_sub(sell)
                 .filter(|value| value.scale() == buy.scale().max(sell.scale()))
                 .ok_or(Error::Integrity)?;
-            Ok(Metrics { largest, net })
+            Ok(Metrics {
+                known: true,
+                largest,
+                net,
+            })
         })
         .collect()
 }
@@ -71,6 +84,9 @@ pub fn compare(
     let mut next_single = 0;
     let mut next_net = 0;
     for (index, window) in metrics.enumerate() {
+        if !window.known {
+            continue;
+        }
         let start = index * step_ms;
         for (counts, next, value) in [
             (&mut result.single, &mut next_single, window.largest),

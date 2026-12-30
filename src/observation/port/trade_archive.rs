@@ -6,6 +6,7 @@ pub struct Archive {
     pub symbol: String,
     pub date: Date,
     pub sha256: String,
+    pub covered_seconds: Option<Vec<bool>>,
 }
 
 // Архив содержит только исполнения. Времени получения и книги в этом порту нет.
