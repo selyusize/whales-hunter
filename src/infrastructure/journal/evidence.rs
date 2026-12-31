@@ -5,10 +5,27 @@ use super::{
 use crate::{
     Error, IngestResult, InstrumentKey, ResearchObservation, ResearchProfile, SourceChannel,
     infrastructure::archive::reader::RawSegmentEvidence,
-    observation::entity::journal_input::journal_input::CapturedInput,
+    observation::entity::{
+        delivery_signal::delivery_signal::SourceGeneration,
+        journal_input::journal_input::CapturedInput,
+    },
 };
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ObservationReceipt {
+    pub session_id: Uuid,
+    pub journal_key: Option<String>,
+    pub observation_id: String,
+    pub observation_sha256: String,
+    pub key: InstrumentKey,
+    pub profile_name: Option<String>,
+    pub activation_id: Option<Uuid>,
+    pub decision_sequence: u64,
+    pub decision_sha256: String,
+    pub result_sha256: String,
+}
 
 #[derive(Debug, serde::Serialize)]
 pub struct ObservationEvidence {
@@ -41,6 +58,41 @@ pub struct VerifiedEvidence {
     pub raw_session_sha256: String,
     pub segments: Vec<RawSegmentEvidence>,
     pub observations: Vec<ObservationEvidence>,
+}
+
+impl VerifiedEvidence {
+    pub fn match_receipt(
+        &self,
+        receipt: &ObservationReceipt,
+        generation: SourceGeneration,
+    ) -> Option<&ObservationEvidence> {
+        if self.version != 1
+            || !generation.valid()
+            || self.session_id != receipt.session_id
+            || self.session_id != generation.session
+            || self.journal_key != receipt.journal_key
+            || receipt.activation_id != Some(generation.activation)
+        {
+            return None;
+        }
+        let mut rows = self
+            .observations
+            .iter()
+            .filter(|row| row.observation_id == receipt.observation_id);
+        let row = rows.next()?;
+        if rows.next().is_some() {
+            return None;
+        }
+        (row.key == receipt.key
+            && row.generation_id == generation.generation
+            && row.activation_id == generation.activation
+            && Some(row.profile_name.as_str()) == receipt.profile_name.as_deref()
+            && row.observation_sha256 == receipt.observation_sha256
+            && row.decision_sequence == receipt.decision_sequence
+            && row.decision_sha256 == receipt.decision_sha256
+            && row.result_sha256 == receipt.result_sha256)
+            .then_some(row)
+    }
 }
 
 struct Activation {

@@ -1,8 +1,8 @@
 use super::concurrent_journal_input;
 use crate::{
     Error, FeedInput, FlowDetector, IngestHandler, IngestListener, IngestResult, InstrumentKey,
-    JournalWriter, MarketData, MarketKind, MarketVenue, Quality, RecorderConfig,
-    ResearchObservation, SourceChannel, Venue,
+    JournalWriter, MarketData, MarketKind, MarketVenue, ObservationReceipt, Quality,
+    RecorderConfig, ResearchObservation, SourceChannel, Venue,
     infrastructure::stream::dynamic::{self, TransportNotice},
     listener::observation::apply_subscription::handler::{
         Declaration, Input, Listener, Operation, Request,
@@ -30,6 +30,7 @@ pub enum ApplicationNotice {
         observation: Box<ResearchObservation>,
         source_generation: SourceGeneration,
         candidates: Vec<(String, u64)>,
+        receipt: Box<ObservationReceipt>,
     },
     Closed {
         session: Uuid,
@@ -48,6 +49,7 @@ struct Work {
 }
 struct Finished {
     result: IngestResult,
+    receipts: Vec<ObservationReceipt>,
     completion: Option<Request>,
     generation: Option<Uuid>,
     last_trade: Option<time::OffsetDateTime>,
@@ -207,7 +209,7 @@ pub(crate) async fn run(
                     FeedInput::ActivateProfile { at, .. } => (*at, None, None, false),
                     _ => (Instant::now(), None, None, false),
                 };
-                let result =
+                let (result, receipts) =
                     concurrent_journal_input(&journal, work.input, |input| listener.listen(input))?;
                 if !result.ignored {
                     if let Some(next) = boundary {
@@ -241,6 +243,7 @@ pub(crate) async fn run(
                     results
                         .try_send(Finished {
                             result,
+                            receipts,
                             completion: work.completion,
                             generation,
                             last_trade,
@@ -364,7 +367,7 @@ pub(crate) async fn run(
                     }
                 }
                 next=finished.recv()=>{
-                    let Finished {result,completion,generation,last_trade,observed_at}=next.ok_or(Error::Integrity)?;
+                    let Finished {result,receipts,completion,generation,last_trade,observed_at}=next.ok_or(Error::Integrity)?;
                     if status_claimed && !result.ignored {
                         if result.changed { refresh_status=true; }
                         views.insert(result.key.clone(),SourceView{session_id:result.session_id,transport_ready:result.transport_ready,flow_usable:result.flow_usable,trades_quality:result.trades_quality,named_detectors:result.named_detectors.iter().map(|(name,r)|(name.clone(),(r.profile_configured,r.single_eligible,r.net_eligible))).collect(),generation,last_trade,observed_at});
@@ -378,7 +381,10 @@ pub(crate) async fn run(
                     if result.request_trade_reconnect || result.request_book_recovery || !result.profile_errors.is_empty() {
                         return Err(Error::Integrity);
                     }
-                    for observation in result.research_observations {
+                    if receipts.len()!=result.research_observations.len() {
+                        return Err(Error::Integrity);
+                    }
+                    for (observation,receipt) in result.research_observations.into_iter().zip(receipts) {
                         let binding = if status_claimed && !result.ignored && result.flow_usable && last_trade.is_some()
                             && session==Some(result.session_id) && observed_at.elapsed()<Duration::from_secs(2)
                             && let (Some(generation),Some(activation),Some(profile))=(generation,observation.activation_id,observation.profile_name.as_ref())
@@ -399,7 +405,7 @@ pub(crate) async fn run(
                         research_notices.push(match binding {
                             Some((source_generation,candidates))=>{
                                 refresh_status=true;
-                                ApplicationNotice::BoundResearch{observation:Box::new(observation),source_generation,candidates}
+                                ApplicationNotice::BoundResearch{observation:Box::new(observation),source_generation,candidates,receipt:Box::new(receipt)}
                             }
                             None=>ApplicationNotice::Research(Box::new(observation)),
                         });

@@ -1,7 +1,10 @@
-use super::format::{self, Entry, Footer, Header, Record};
+use super::{
+    evidence::ObservationReceipt,
+    format::{self, Entry, Footer, Header, Record},
+};
 use crate::infrastructure::archive::journal_catalog;
 use crate::{
-    Error,
+    Error, IngestResult,
     observation::entity::{
         instrument::instrument::FeedInput,
         journal_input::journal_input::{CapturedInput, TransportCommand},
@@ -143,6 +146,63 @@ impl JournalWriter {
     }
 
     pub fn append(&mut self, input: CapturedInput, result: &impl Serialize) -> Result<(), Error> {
+        self.append_record(input, result).map(|_| ())
+    }
+
+    pub(crate) fn append_ingest(
+        &mut self,
+        input: CapturedInput,
+        result: &IngestResult,
+    ) -> Result<Vec<ObservationReceipt>, Error> {
+        let record = self.append_record(input, result)?;
+        if result.research_observations.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.failed = true;
+        let (venue, session_id) = record.input.session();
+        if result.ignored || session_id != result.session_id || venue != result.key.venue {
+            return Err(Error::Integrity);
+        }
+        let journal_key = if self.managed {
+            Some(format!(
+                "live/{}",
+                self.path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(Error::Integrity)?
+            ))
+        } else {
+            None
+        };
+        let mut receipts = Vec::with_capacity(result.research_observations.len());
+        let mut ids = std::collections::HashSet::new();
+        for observation in &result.research_observations {
+            if observation.key != result.key || !ids.insert(&observation.id) {
+                return Err(Error::Integrity);
+            }
+            receipts.push(ObservationReceipt {
+                session_id,
+                journal_key: journal_key.clone(),
+                observation_id: observation.id.clone(),
+                observation_sha256: format::digest(observation)?,
+                key: observation.key.clone(),
+                profile_name: observation.profile_name.clone(),
+                activation_id: observation.activation_id,
+                decision_sequence: record.sequence,
+                decision_sha256: record.sha256.clone(),
+                result_sha256: record.result_sha256.clone(),
+            });
+        }
+        self.file.get_ref().sync_all()?;
+        self.failed = false;
+        Ok(receipts)
+    }
+
+    fn append_record(
+        &mut self,
+        input: CapturedInput,
+        result: &impl Serialize,
+    ) -> Result<Record, Error> {
         if self.failed || self.finished {
             return Err(Error::Integrity);
         }
@@ -160,12 +220,15 @@ impl JournalWriter {
             sha256: String::new(),
         };
         record.sha256 = format::record_digest(&record)?;
-        let chain = record.sha256.clone();
-        self.write(&Entry::Record(Box::new(record)))?;
+        let entry = Entry::Record(Box::new(record));
+        self.write(&entry)?;
+        let Entry::Record(record) = entry else {
+            return Err(Error::Integrity);
+        };
         self.count = sequence;
-        self.chain = chain;
+        self.chain = record.sha256.clone();
         self.failed = false;
-        Ok(())
+        Ok(*record)
     }
 
     pub fn invalidate(&mut self) {
@@ -229,4 +292,67 @@ fn create_part(path: &Path) -> Result<BufWriter<File>, Error> {
             .mode(0o600)
             .open(path)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Context, IngestHandler, IngestListener, InstrumentKey, MarketKind, MarketVenue,
+        ResearchObservation,
+    };
+    use rust_decimal::Decimal;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[test]
+    fn failed_record_or_conflicting_observations_never_return_receipts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let origin = Instant::now();
+        let key = InstrumentKey {
+            venue: MarketVenue::Bybit,
+            market: MarketKind::LinearPerpetual,
+            symbol: "BTCUSDT".into(),
+        };
+        let session_id = Uuid::new_v4();
+        let input = FeedInput::Begin {
+            key: key.clone(),
+            session_id,
+        };
+        let captured = CapturedInput::capture(&input, origin)?;
+        let listener = IngestListener::new(Arc::new(IngestHandler::default()));
+        let mut result = listener.listen(input)?;
+        result.research_observations.push(ResearchObservation {
+            id: "a".repeat(64),
+            profile_name: Some("fixture".into()),
+            activation_id: Some(Uuid::new_v4()),
+            key,
+            window_start_ms: 0,
+            signals: Vec::new(),
+            block_notional: Decimal::ZERO,
+            unknown_block_notional: Decimal::ZERO,
+            impact: None,
+            context: Context::default(),
+        });
+        let mut limited =
+            JournalWriter::create(&dir.path().join("limited.ndjson"), vec![], 4096, origin)?;
+        limited.max_bytes = limited.bytes + 1;
+        assert!(matches!(
+            limited.append_ingest(captured.clone(), &result),
+            Err(Error::Capacity)
+        ));
+        assert!(limited.finish().is_err());
+        let mut conflict =
+            JournalWriter::create(&dir.path().join("conflict.ndjson"), vec![], 4096, origin)?;
+        result
+            .research_observations
+            .push(result.research_observations[0].clone());
+        assert!(matches!(
+            conflict.append_ingest(captured, &result),
+            Err(Error::Integrity)
+        ));
+        assert!(conflict.finish().is_err());
+        Ok(())
+    }
 }

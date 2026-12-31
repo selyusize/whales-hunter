@@ -1,7 +1,7 @@
 pub mod subscription_runtime;
 use crate::InstrumentKey;
 use crate::{
-    Error, FeedInput, IngestResult, RecorderConfig,
+    Error, FeedInput, IngestResult, ObservationReceipt, RecorderConfig,
     infrastructure::{journal::writer::JournalWriter, stream},
     listener::observation::receive_frame::{handler::Listener, status::SourceStatus},
 };
@@ -33,7 +33,7 @@ fn concurrent_journal_input(
     journal: &Mutex<JournalWriter>,
     input: FeedInput,
     apply: impl FnOnce(FeedInput) -> Result<IngestResult, Error>,
-) -> Result<IngestResult, Error> {
+) -> Result<(IngestResult, Vec<ObservationReceipt>), Error> {
     let captured = {
         let mut writer = journal.lock().map_err(|_| Error::Integrity)?;
         match writer.capture(&input) {
@@ -52,11 +52,13 @@ fn concurrent_journal_input(
         }
     };
     let mut writer = journal.lock().map_err(|_| Error::Integrity)?;
-    if let Err(error) = writer.append(captured, &result) {
-        writer.invalidate();
-        return Err(error);
+    match writer.append_ingest(captured, &result) {
+        Ok(receipts) => Ok((result, receipts)),
+        Err(error) => {
+            writer.invalidate();
+            Err(error)
+        }
     }
-    Ok(result)
 }
 
 pub async fn record(config: RecorderConfig, listener: Arc<Listener>) -> Result<(), Error> {
@@ -71,7 +73,7 @@ pub async fn record_with_journal(
 ) -> Result<(), Error> {
     let sink = Arc::new(move |input| {
         let result = if let Some(journal) = &journal {
-            concurrent_journal_input(journal, input, |input| listener.listen(input))?
+            concurrent_journal_input(journal, input, |input| listener.listen(input))?.0
         } else {
             listener.listen(input)?
         };
@@ -165,7 +167,7 @@ mod tests {
             release.send(())?;
             task.join().map_err(|_| Error::Integrity)??;
             eth_task.join().map_err(|_| Error::Integrity)?;
-            assert_eq!(independent??.key.symbol, "ETHUSDT");
+            assert_eq!(independent??.0.key.symbol, "ETHUSDT");
             Ok(())
         })?;
         journal.lock().map_err(|_| Error::Integrity)?.finish()?;

@@ -955,21 +955,40 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
             .is_none()
     );
 
-    let (source_generation, routes, observation) = timeout(Duration::from_secs(3), async {
-        while let Some(notice) = rx.recv().await {
-            if let ApplicationNotice::BoundResearch {
-                observation,
-                source_generation,
-                candidates,
-            } = notice
-            {
-                return (source_generation, candidates, observation);
+    let (source_generation, routes, observation, receipt) =
+        timeout(Duration::from_secs(3), async {
+            while let Some(notice) = rx.recv().await {
+                if let ApplicationNotice::BoundResearch {
+                    observation,
+                    source_generation,
+                    candidates,
+                    receipt,
+                } = notice
+                {
+                    return (source_generation, candidates, observation, receipt);
+                }
             }
-        }
-        panic!("no bound research");
-    })
-    .await?;
+            panic!("no bound research");
+        })
+        .await?;
     assert_eq!(routes, vec![("one".into(), 3)]);
+    let recorded = serde_json::to_value(&receipt)?;
+    assert_eq!(recorded["observation_id"], observation.id);
+    assert_eq!(recorded["session_id"], json!(source_generation.session));
+    assert_eq!(
+        recorded["activation_id"],
+        json!(source_generation.activation)
+    );
+    assert!(recorded["journal_key"].is_null());
+    let prefix = std::fs::read_to_string(&path)?;
+    let decision = prefix
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["data"]["sequence"] == recorded["decision_sequence"])
+        .expect("live receipt references a written decision");
+    assert_eq!(decision["data"]["sha256"], recorded["decision_sha256"]);
+    assert_eq!(decision["data"]["result_sha256"], recorded["result_sha256"]);
+
     assert_eq!(source_generation.session.to_string(), old_session);
     assert_eq!(
         observation.activation_id,
@@ -1366,5 +1385,184 @@ async fn dynamic_raw_verification_isolates_interleaved_instruments_and_pending_u
     assert_eq!(proof.dynamic_raw_frames_verified, Some(9));
     assert_eq!(proof.dynamic_raw_acks_verified, Some(3));
     assert_eq!(proof.raw_gaps_observed, Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_receipt_matches_verified_replay_after_clean_shutdown()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use whales::subscriptions::{
+        ConfirmRepository, Confirmation, Error, SnapshotRepository, StatusInput, StatusRepository,
+        run_bybit_application_with_repository,
+    };
+
+    struct Fixture(Declaration);
+    #[async_trait::async_trait]
+    impl SnapshotRepository for Fixture {
+        async fn snapshot(&self) -> Result<Vec<Declaration>, Error> {
+            Ok(vec![self.0.clone()])
+        }
+    }
+    #[async_trait::async_trait]
+    impl ConfirmRepository for Fixture {
+        async fn confirm(&self, _: Confirmation<'_>) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+    #[async_trait::async_trait]
+    impl StatusRepository for Fixture {
+        async fn apply_status(&self, _: StatusInput) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Bybit,
+        format!("ws://{}", tcp.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let path = dir.path().join("live.control.ndjson");
+    let journal = JournalWriter::create_rotating(&path, vec![], 1_000_000, 4096, Instant::now())?;
+    let (notices, mut rx) = mpsc::channel(32);
+    let task = tokio::spawn(run_bybit_application_with_repository(
+        config,
+        runtime_catalog(),
+        Arc::new(Fixture(declaration(None, "one", 0, true))),
+        journal,
+        notices,
+    ));
+    let mut socket = accept_async(timeout(Duration::from_secs(3), tcp.accept()).await??.0).await?;
+    let wire: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .unwrap()?
+            .to_text()?,
+    )?;
+    socket
+        .send(Message::text(
+            json!({"op":"subscribe","success":true,"req_id":wire["req_id"]}).to_string(),
+        ))
+        .await?;
+    candidates(&mut rx, &[("one", 1)]).await;
+    let wall = || (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let trade = |id: &str, ms: i64| json!({"i":id,"T":ms,"s":"BTCUSDT","S":"Buy","p":"100","v":"1","BT":false});
+    let now = wall();
+    socket.send(Message::text(json!({"topic":"publicTrade.BTCUSDT","ts":now,"data":[trade("receipt-warm1",now),trade("receipt-warm2",now)]}).to_string())).await?;
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    let now = wall();
+    socket.send(Message::text(json!({"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":now,"cts":now,"data":{"s":"BTCUSDT","u":1,"seq":1,"b":[["99","1"]],"a":[["100","2"]]}}).to_string())).await?;
+    socket.send(Message::text(json!({"topic":"tickers.BTCUSDT","type":"snapshot","ts":now,"cs":1,"data":{"symbol":"BTCUSDT","markPrice":"100"}}).to_string())).await?;
+    socket
+        .send(Message::text(
+            json!({"topic":"publicTrade.BTCUSDT","ts":now,"data":[trade("receipt-fresh",now)]})
+                .to_string(),
+        ))
+        .await?;
+    let (receipt, generation, observation) = timeout(Duration::from_secs(4), async {
+        while let Some(notice) = rx.recv().await {
+            if let ApplicationNotice::BoundResearch {
+                observation,
+                source_generation,
+                candidates,
+                receipt,
+            } = notice
+            {
+                assert_eq!(candidates, vec![("one".into(), 1)]);
+                return (receipt, source_generation, observation);
+            }
+        }
+        panic!("no bound research");
+    })
+    .await?;
+    let recorded = serde_json::to_value(&receipt)?;
+    assert_eq!(recorded["journal_key"], "live/live.control.ndjson");
+    assert_eq!(recorded["observation_id"], observation.id);
+    assert_eq!(recorded["session_id"], json!(generation.session));
+    assert_eq!(recorded["activation_id"], json!(generation.activation));
+    assert!(!path.with_extension("manifest").exists());
+    // The receipt precedes the final archive hash, but the decision must already exist.
+    let mut decision = None;
+    for part in std::fs::read_dir(dir.path())? {
+        let part = part?.path();
+        if part
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("live.control.ndjson")
+        {
+            for line in std::fs::read_to_string(part)?.lines() {
+                let row: Value = serde_json::from_str(line)?;
+                if row["data"]["sequence"] == recorded["decision_sequence"] {
+                    decision = Some(row);
+                    break;
+                }
+            }
+        }
+    }
+    let decision = decision.expect("record present before shutdown");
+    assert_eq!(recorded["decision_sha256"], decision["data"]["sha256"]);
+    assert_eq!(recorded["result_sha256"], decision["data"]["result_sha256"]);
+    socket
+        .send(Message::text(json!({"op":"pong"}).to_string()))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    shutdown_tx.send(true)?;
+    timeout(Duration::from_secs(4), task).await???;
+    let segments = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|p| p.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "zst"))
+        .collect();
+    let verified = replay_research_with_archives(path, segments)?
+        .verified_evidence
+        .expect("verified closed session");
+    assert_eq!(verified.session_id, generation.session);
+    assert_eq!(
+        verified
+            .match_receipt(&receipt, generation)
+            .unwrap()
+            .observation_id,
+        observation.id
+    );
+    let mut wrong_generation = generation;
+    wrong_generation.generation = uuid::Uuid::new_v4();
+    assert!(verified.match_receipt(&receipt, wrong_generation).is_none());
+    let mut changed = receipt.as_ref().clone();
+    changed.decision_sha256 = "0".repeat(64);
+    assert!(verified.match_receipt(&changed, generation).is_none());
+    let mut changed = receipt.as_ref().clone();
+    changed.observation_sha256 = "0".repeat(64);
+    assert!(verified.match_receipt(&changed, generation).is_none());
+    let mut changed = receipt.as_ref().clone();
+    changed.journal_key = Some("live/other.control.ndjson".into());
+    assert!(verified.match_receipt(&changed, generation).is_none());
+    let mut changed = receipt.as_ref().clone();
+    changed.key.symbol = "ETHUSDT".into();
+    assert!(verified.match_receipt(&changed, generation).is_none());
+    let row = verified
+        .observations
+        .iter()
+        .find(|row| row.observation_id == observation.id)
+        .expect("exact same observation");
+    assert_eq!(row.generation_id, generation.generation);
+    assert_eq!(row.activation_id, generation.activation);
+    let verified_row = serde_json::to_value(row)?;
+    for field in [
+        "observation_id",
+        "observation_sha256",
+        "key",
+        "profile_name",
+        "activation_id",
+        "decision_sequence",
+        "decision_sha256",
+        "result_sha256",
+    ] {
+        assert_eq!(verified_row[field], recorded[field], "{field}");
+    }
     Ok(())
 }
