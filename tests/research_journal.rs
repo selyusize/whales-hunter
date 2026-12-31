@@ -118,6 +118,10 @@ fn journal_replays_controls_profile_and_exact_observation() -> Result<(), Box<dy
     assert_eq!(live[0].signals[0].available_at_ms, 2800);
     journal.finish()?;
     let facts = serde_json::to_value(&live[0])?["facts"].clone();
+    assert_eq!(
+        facts["window"]["last_included_received_at"],
+        serde_json::to_value(OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(1100))?
+    );
     assert_eq!(facts["window"]["buy_notional"], "200");
     let replay = replay_research(path.clone())?;
     assert_eq!(replay.records, 8);
@@ -932,6 +936,9 @@ fn decision_facts_freeze_admitted_executions_and_profile_at_window_close()
         if let FeedInput::TimedEvent { event, .. } = &mut input {
             event.frame_sequence = frame;
             event.event_index = index;
+            event.received_at = event
+                .received_at
+                .map(|at| at + time::Duration::nanoseconds(123456));
             if let MarketData::Trade(t) = &mut event.data {
                 t.qty = Decimal::from(qty);
                 t.block_trade = block;
@@ -980,6 +987,31 @@ fn decision_facts_freeze_admitted_executions_and_profile_at_window_close()
         assert_eq!(facts["window"]["largest_notional"], "300");
         assert_eq!(facts["window"]["largest_trade_received_ms"], 2200);
         assert_eq!(facts["window"]["last_included_received_ms"], 2300);
+        assert_eq!(
+            facts["window"]["largest_trade_received_at"],
+            serde_json::to_value(
+                OffsetDateTime::UNIX_EPOCH
+                    + time::Duration::milliseconds(2200)
+                    + time::Duration::nanoseconds(123456)
+            )?
+        );
+        assert_eq!(
+            facts["window"]["last_included_received_at"],
+            serde_json::to_value(
+                OffsetDateTime::UNIX_EPOCH
+                    + time::Duration::milliseconds(2300)
+                    + time::Duration::nanoseconds(123456)
+            )?
+        );
+        assert_eq!(
+            facts["decision_at"],
+            serde_json::to_value(
+                OffsetDateTime::UNIX_EPOCH
+                    + time::Duration::milliseconds(3800)
+                    + time::Duration::nanoseconds(123456)
+            )?
+        );
+
         assert_eq!(facts["window"]["complete"], true);
         assert_eq!(facts["window"]["pressure_known"], true);
         let source = facts["sources"]
@@ -991,7 +1023,11 @@ fn decision_facts_freeze_admitted_executions_and_profile_at_window_close()
         assert_eq!(source["quality"], "ready");
         assert_eq!(
             source["last_successful_frame"],
-            serde_json::to_value(OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(2400))?
+            serde_json::to_value(
+                OffsetDateTime::UNIX_EPOCH
+                    + time::Duration::milliseconds(2400)
+                    + time::Duration::nanoseconds(123456)
+            )?
         );
         let book = facts["sources"]
             .as_array()
@@ -1067,5 +1103,21 @@ fn previous_engine_does_not_invent_new_decision_facts() -> Result<(), Box<dyn st
             .get("facts")
             .is_none()
     );
+    Ok(())
+}
+
+#[test]
+fn facts_engine_preserves_original_digest_without_new_exact_times()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/control-v2.2.ndjson");
+    let report = replay_research(path)?;
+    assert_eq!(report.records, 8);
+    assert_eq!(report.observations.len(), 1);
+    let facts = report.observations[0].facts.as_ref().unwrap();
+    assert_eq!(facts.window.last_included_received_ms, Some(1100));
+    assert!(facts.window.last_included_received_at.is_none());
+    assert!(facts.window.largest_trade_received_at.is_none());
+    assert!(facts.decision_at.is_none());
     Ok(())
 }

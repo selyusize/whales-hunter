@@ -89,6 +89,10 @@ pub struct WindowFacts {
     pub largest_trade: Option<Trade>,
     pub largest_trade_received_ms: Option<i64>,
     pub last_included_received_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub largest_trade_received_at: Option<time::OffsetDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_included_received_at: Option<time::OffsetDateTime>,
 }
 
 pub struct Window {
@@ -104,6 +108,8 @@ pub struct Window {
     largest_trade_key: Option<(String, Option<i64>)>,
     largest_trade_received_ms: Option<i64>,
     last_included_received_ms: Option<i64>,
+    largest_trade_received_at: Option<time::OffsetDateTime>,
+    last_included_received_at: Option<time::OffsetDateTime>,
     block_notional: Decimal,
     unknown_block_notional: Decimal,
     seen: HashMap<(String, Option<i64>), Trade>,
@@ -143,6 +149,8 @@ impl Window {
             largest_trade_key: None,
             largest_trade_received_ms: None,
             last_included_received_ms: None,
+            largest_trade_received_at: None,
+            last_included_received_at: None,
             block_notional: Decimal::ZERO,
             unknown_block_notional: Decimal::ZERO,
             seen: HashMap::new(),
@@ -157,6 +165,21 @@ impl Window {
     }
 
     pub fn accept(&mut self, trade: Trade, received_ms: Option<i64>) -> Result<(), Error> {
+        self.accept_captured(trade, received_ms, None)
+    }
+
+    pub(crate) fn accept_captured(
+        &mut self,
+        trade: Trade,
+        received_ms: Option<i64>,
+        received_at: Option<time::OffsetDateTime>,
+    ) -> Result<(), Error> {
+        let exact = received_at.filter(|at| {
+            at.offset() == time::UtcOffset::UTC
+                && received_ms.is_some_and(|ms| {
+                    at.unix_timestamp_nanos().div_euclid(1_000_000) == i128::from(ms)
+                })
+        });
         if !(self.start_ms..self.end_ms).contains(&trade.executed_at_ms) {
             return Err(Error::Config("Сделка вне границ окна".into()));
         }
@@ -220,7 +243,15 @@ impl Window {
                 if amount > previous_largest {
                     self.largest_trade_key = Some(id.clone());
                     self.largest_trade_received_ms = received_ms;
+                    self.largest_trade_received_at = exact;
                 }
+                self.last_included_received_at = if self.trade_count == 1 {
+                    exact
+                } else {
+                    self.last_included_received_at
+                        .zip(exact)
+                        .map(|(last, received)| last.max(received))
+                };
                 if let Some(received) = received_ms {
                     self.last_included_received_ms = Some(
                         self.last_included_received_ms
@@ -306,6 +337,8 @@ impl Window {
             largest_trade,
             largest_trade_received_ms: self.largest_trade_received_ms,
             last_included_received_ms: self.last_included_received_ms,
+            largest_trade_received_at: self.largest_trade_received_at,
+            last_included_received_at: self.last_included_received_at,
         })
     }
 

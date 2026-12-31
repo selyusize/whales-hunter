@@ -111,9 +111,8 @@ impl Handler {
             }
             _ => None,
         };
-        let research_received = research_event
-            .as_ref()
-            .and_then(|event| event.received_at)
+        let research_received_at = research_event.as_ref().and_then(|event| event.received_at);
+        let research_received = research_received_at
             .and_then(|at| i64::try_from(at.unix_timestamp_nanos().div_euclid(1_000_000)).ok());
         let research_at = match &command.input {
             FeedInput::TimedEvent { at, .. } | FeedInput::Tick { at, .. } => Some(*at),
@@ -138,7 +137,7 @@ impl Handler {
                     research.gap(SourceChannel::All);
                     None
                 } else {
-                    research.clock(research_received, research_at)
+                    research.clock(research_received, research_at, research_received_at)
                 };
                 if let Some(now) = now {
                     research_now.insert(name.clone(), now);
@@ -519,7 +518,7 @@ impl Handler {
             if ignored {
                 break;
             }
-            let Some(now) = research_now.get(name).copied() else {
+            let Some((now, decision_at)) = research_now.get(name).copied() else {
                 continue;
             };
             if key.venue == MarketVenue::Bybit
@@ -626,6 +625,7 @@ impl Handler {
                     facts: Some(ResearchFacts {
                         profile: research.config.clone(),
                         window: window.facts()?,
+                        decision_at,
                         sources: [
                             (SourceChannel::Trades, state.trades_quality),
                             (SourceChannel::Book, state.book_quality),
@@ -649,7 +649,7 @@ impl Handler {
                 && let Some(event) = research_event.as_ref()
                 && let MarketData::Trade(trade) = &event.data
             {
-                match research.accept(trade.clone(), now) {
+                match research.accept(trade.clone(), now, research_received_at) {
                     Ok(late) => research_late_trade |= late,
                     Err(error) => {
                         if name.is_empty() {

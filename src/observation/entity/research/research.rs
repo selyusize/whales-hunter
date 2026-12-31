@@ -48,6 +48,8 @@ pub struct ResearchFacts {
     pub profile: ResearchProfile,
     pub window: WindowFacts,
     pub sources: [DecisionSource; 5],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -113,6 +115,7 @@ pub(crate) struct ResearchState {
     pub context: ContextHistory,
     pub last_received_ms: Option<i64>,
     anchor: Option<(Instant, i64)>,
+    anchor_utc: Option<time::OffsetDateTime>,
     ready_since: Option<i64>,
     windows: BTreeMap<i64, Window>,
 }
@@ -126,6 +129,7 @@ impl ResearchState {
             activation: None,
             last_received_ms: None,
             anchor: None,
+            anchor_utc: None,
             ready_since: None,
             windows: BTreeMap::new(),
         }
@@ -139,7 +143,18 @@ impl ResearchState {
         state
     }
 
-    pub fn clock(&mut self, received_ms: Option<i64>, at: Option<Instant>) -> Option<i64> {
+    pub fn clock(
+        &mut self,
+        received_ms: Option<i64>,
+        at: Option<Instant>,
+        received_at: Option<time::OffsetDateTime>,
+    ) -> Option<(i64, Option<time::OffsetDateTime>)> {
+        let exact = received_at.filter(|at| {
+            at.offset() == time::UtcOffset::UTC
+                && received_ms.is_some_and(|ms| {
+                    at.unix_timestamp_nanos().div_euclid(1_000_000) == i128::from(ms)
+                })
+        });
         let now = match (received_ms, at, self.anchor) {
             (Some(now), _, _) => now,
             (None, Some(at), Some((anchor, ms))) => {
@@ -153,11 +168,24 @@ impl ResearchState {
             self.anchor = None;
             return None;
         }
+        let decision_at = if received_ms.is_some() {
+            exact
+        } else {
+            self.anchor
+                .zip(self.anchor_utc)
+                .zip(at)
+                .and_then(|(((anchor, _), utc), at)| {
+                    let elapsed =
+                        time::Duration::try_from(at.checked_duration_since(anchor)?).ok()?;
+                    utc.checked_add(elapsed)
+                })
+        };
         self.last_received_ms = Some(now);
         if let (Some(ms), Some(at)) = (received_ms, at) {
             self.anchor = Some((at, ms));
+            self.anchor_utc = exact;
         }
-        Some(now)
+        Some((now, decision_at))
     }
 
     pub fn gap(&mut self, channel: SourceChannel) {
@@ -181,6 +209,7 @@ impl ResearchState {
         }
         if channel == SourceChannel::All {
             self.anchor = None;
+            self.anchor_utc = None;
         }
     }
 
@@ -212,7 +241,12 @@ impl ResearchState {
             && start < self.config.flow.trained_until_ms.saturating_add(86_400_000)
     }
 
-    pub fn accept(&mut self, trade: Trade, received_ms: i64) -> Result<bool, Error> {
+    pub fn accept(
+        &mut self,
+        trade: Trade,
+        received_ms: i64,
+        received_at: Option<time::OffsetDateTime>,
+    ) -> Result<bool, Error> {
         let start = trade
             .executed_at_ms
             .div_euclid(1000)
@@ -238,7 +272,7 @@ impl ResearchState {
                 1000,
             )?),
         };
-        window.accept(trade, Some(received_ms))?;
+        window.accept_captured(trade, Some(received_ms), received_at)?;
         Ok(false)
     }
 }

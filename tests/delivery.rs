@@ -508,3 +508,83 @@ fn large_trade_identity_uses_trade_id_not_window_time() {
     assert_eq!(make(at(0), "t1").id(), make(at(1), "t1").id());
     assert_ne!(make(at(0), "t1").id(), make(at(0), "t2").id());
 }
+
+#[test]
+fn decision_time_does_not_replace_original_receipt_time_or_allow_early_publish()
+-> Result<(), Box<dyn std::error::Error>> {
+    use whales::delivery::{Channel, DataQuality, Explanation, HistoricalSource, Market};
+    let wire = serde_json::to_value(signal(1, Mode::Live).event_at(at(1))?)?;
+    let payload: Payload =
+        serde_json::from_value(serde_json::json!({"type":wire["type"],"data":wire["data"]}))?;
+    let received = at(0) - Duration::milliseconds(200) + Duration::nanoseconds(123456);
+    let decision = at(0) + Duration::milliseconds(750);
+    let original = Signal::new(
+        Mode::Live,
+        Audience::Operational,
+        "trace-42".into(),
+        at(0),
+        received,
+        payload.clone(),
+    )?;
+    assert!(original.event_at(at(1)).is_err());
+    assert!(
+        original
+            .clone()
+            .with_decision_available_at(received)
+            .is_err()
+    );
+    assert!(
+        original
+            .clone()
+            .with_decision_available_at(at(0) - Duration::nanoseconds(1))
+            .is_err()
+    );
+    let explanation = Explanation {
+        calculation_parameters: BTreeMap::from([("window_ms".into(), "1000".into())]),
+        source_states: vec![HistoricalSource {
+            venue: whales::MarketVenue::Bybit,
+            market: Market::Linear,
+            symbol: "BTCUSDT".into(),
+            channel: Channel::Trades,
+            quality: DataQuality::Complete,
+            last_successful_frame: Some(at(0) + Duration::milliseconds(100)),
+            reason: None,
+        }],
+    };
+    assert!(
+        original
+            .clone()
+            .with_explanation(explanation.clone())
+            .is_err()
+    );
+    let timed = original
+        .with_decision_available_at(decision)?
+        .with_explanation(explanation)?;
+    assert!(timed.event_at(decision - Duration::nanoseconds(1)).is_err());
+    let event = timed.event_at(decision)?;
+    let wire = serde_json::to_value(&event)?;
+    assert_eq!(
+        wire["received_at"],
+        received.format(&time::format_description::well_known::Rfc3339)?
+    );
+    assert_eq!(
+        wire["occurred_at"],
+        at(0).format(&time::format_description::well_known::Rfc3339)?
+    );
+    assert_eq!(
+        wire["published_at"],
+        decision.format(&time::format_description::well_known::Rfc3339)?
+    );
+    assert!(wire.get("decision_available_at").is_none());
+    assert_eq!(Event::decode(&serde_json::to_vec(&event)?)?, event);
+    let invalid = Signal::new(
+        Mode::Live,
+        Audience::Operational,
+        "trace".into(),
+        at(0),
+        at(-2),
+        payload,
+    )?;
+    assert!(invalid.with_decision_available_at(decision).is_err());
+    Ok(())
+}

@@ -165,7 +165,11 @@ impl Spec {
             return Some("clock");
         };
         let max_age = time::Duration::milliseconds(max_age_ms);
-        if received < occurred || at < received {
+        let available = signal.delivery_available_at();
+        if (received < occurred && signal.decision_available_at().is_none())
+            || available < occurred
+            || at < available
+        {
             return Some("clock");
         }
         if expires - occurred > max_age {
@@ -204,7 +208,7 @@ impl Spec {
             accepted(source.quality)
                 && source
                     .last_successful_frame
-                    .is_some_and(|frame| received - frame <= max_age)
+                    .is_some_and(|frame| frame <= available && available - frame <= max_age)
         });
         if !valid_source {
             return Some("source_quality");

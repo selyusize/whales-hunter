@@ -259,6 +259,102 @@ async fn current_revision_quality_and_expiry_gate() -> Result<(), Box<dyn std::e
         frozen
     );
     assert!(frozen.event.expired_at(at(5000)));
+    let payload = serde_json::to_value(signal(1, 500, "complete", false).event_at(at(600))?)?;
+    let payload: Payload =
+        serde_json::from_value(json!({"type":payload["type"],"data":payload["data"]}))?;
+    let received = at(400) + Duration::nanoseconds(123456);
+    let decision = at(1250) + Duration::nanoseconds(123456);
+    let early = Signal::new(
+        Mode::Live,
+        Audience::Operational,
+        "trace".into(),
+        at(500),
+        received,
+        payload.clone(),
+    )?;
+    let explanation = Explanation {
+        calculation_parameters: BTreeMap::from([("window_ms".into(), "1000".into())]),
+        source_states: vec![HistoricalSource {
+            venue: whales::MarketVenue::Bybit,
+            market: Market::Linear,
+            symbol: "BTCUSDT".into(),
+            channel: Channel::Trades,
+            quality: DataQuality::Complete,
+            last_successful_frame: Some(at(700)),
+            reason: None,
+        }],
+    };
+    let mut before_boundary = explanation.clone();
+    before_boundary.source_states[0].last_successful_frame = Some(received);
+    let missing_decision = proof_support::bound(early.clone().with_explanation(before_boundary)?);
+    assert!(matches!(
+        repository.save_with_outbox(&missing_decision).await,
+        Err(RepositoryError::Rejected("clock"))
+    ));
+    let timed = proof_support::bound(
+        early
+            .clone()
+            .with_decision_available_at(decision)?
+            .with_explanation(explanation.clone())?,
+    );
+    repository.save_with_outbox(&timed).await?;
+    repository.save_with_outbox(&timed).await?;
+    assert!(matches!(
+        repository
+            .prepare(timed.id(), decision - Duration::nanoseconds(1))
+            .await,
+        Err(RepositoryError::Rejected("published_at"))
+    ));
+    let prepared = repository.prepare(timed.id(), at(1300)).await?.unwrap();
+    let wire = serde_json::to_value(&prepared.event)?;
+    assert_eq!(
+        wire["received_at"],
+        received.format(&time::format_description::well_known::Rfc3339)?
+    );
+    assert_eq!(
+        wire["occurred_at"],
+        at(500).format(&time::format_description::well_known::Rfc3339)?
+    );
+    assert_eq!(
+        wire["published_at"],
+        at(1300).format(&time::format_description::well_known::Rfc3339)?
+    );
+    assert_eq!(
+        repository.prepare(timed.id(), at(5000)).await?.unwrap(),
+        prepared
+    );
+    let body: serde_json::Value = db
+        .query_one(
+            "SELECT body FROM whales.observations WHERE id=$1",
+            &[&timed.observation_id()],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        body["decision_available_at"],
+        decision.format(&time::format_description::well_known::Rfc3339)?
+    );
+    let altered = proof_support::bound(
+        early
+            .clone()
+            .with_decision_available_at(decision + Duration::nanoseconds(1))?
+            .with_explanation(explanation.clone())?,
+    );
+    assert_eq!(altered.observation_id(), timed.observation_id());
+    assert!(matches!(
+        repository.save_with_outbox(&altered).await,
+        Err(RepositoryError::Conflict)
+    ));
+    let expired = proof_support::bound(
+        early
+            .with_decision_available_at(at(1500))?
+            .with_explanation(explanation)?,
+    );
+    assert!(matches!(
+        repository.save_with_outbox(&expired).await,
+        Err(RepositoryError::Rejected("stale"))
+    ));
+    repository.mark_sent(timed.id()).await?;
 
     let old = proof_support::bound(signal(1, 1000, "complete", true));
     repository.save_with_outbox(&old).await?;

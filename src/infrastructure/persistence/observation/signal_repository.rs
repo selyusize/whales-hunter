@@ -109,6 +109,9 @@ pub(crate) fn canonical_body(snapshot_json: &Value) -> Result<Value, RepositoryE
         "received_at": snapshot_json["received_at"],
         "payload": snapshot_json["payload"]
     });
+    if let Some(available) = snapshot_json.get("decision_available_at") {
+        observation["decision_available_at"] = available.clone();
+    }
     if let Some(explanation) = snapshot_json.get("explanation") {
         observation["explanation"] = explanation.clone();
     }
@@ -142,7 +145,7 @@ impl Repository for PostgresRepository {
             let mut client = self.pool.get().await.map_err(|e| RepositoryError::Unavailable(e.to_string()))?;
             let tx = client.transaction().await.map_err(db_error)?;
             let spec = current_spec(&tx, signal).await?.ok_or(RepositoryError::Rejected("subscription_not_current"))?;
-            if let Some(reason) = spec.delivery_rejection(signal, snapshot.received_at) {
+            if let Some(reason) = spec.delivery_rejection(signal, signal.delivery_available_at()) {
                 return Err(RepositoryError::Rejected(reason));
             }
             if let Some(reason)=current_watermark_rejection(&tx,signal,&spec).await? {

@@ -364,8 +364,11 @@ macro_rules! event_types {
                         if !identifier(&e.event_id) || e.published_at.offset() != UtcOffset::UTC {
                             return Err(DeliveryError::Invalid("event_id/published_at"));
                         }
-                        Signal::new(Mode::Live, Audience::Shadow, e.trace_id.clone(), e.occurred_at, e.received_at, Payload::$variant(e.data.clone()))?;
-                        if e.published_at < e.received_at {
+                        let signal = Signal::new(Mode::Live, Audience::Shadow, e.trace_id.clone(), e.occurred_at, e.received_at, Payload::$variant(e.data.clone()))?;
+                        if e.published_at < e.received_at || (e.received_at < e.occurred_at && match signal.payload() {
+                            Payload::FlowBurst(data) => e.published_at < e.occurred_at || e.occurred_at - e.received_at > time::Duration::milliseconds(i64::from(data.window_ms)),
+                            _ => true,
+                        }) {
                             return Err(DeliveryError::Invalid("published_at"));
                         }
                     },)+
@@ -378,7 +381,9 @@ macro_rules! event_types {
                 if self.mode == Mode::Replay {
                     return Err(DeliveryError::Replay);
                 }
-                if published_at < self.received_at {
+                if published_at < self.delivery_available_at()
+                    || (self.decision_available_at.is_none() && self.received_at < self.occurred_at)
+                {
                     return Err(DeliveryError::Invalid("published_at"));
                 }
                 let published_at = published_at.to_offset(UtcOffset::UTC);
@@ -458,6 +463,12 @@ pub(crate) struct SignalSnapshot {
     pub occurred_at: OffsetDateTime,
     #[serde(with = "utc_time")]
     pub received_at: OffsetDateTime,
+    #[serde(
+        default,
+        with = "utc_time::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_available_at: Option<OffsetDateTime>,
     pub payload: Payload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<Explanation>,
@@ -477,6 +488,10 @@ impl TryFrom<SignalSnapshot> for Signal {
             value.received_at,
             value.payload,
         )?;
+        let signal = match value.decision_available_at {
+            Some(at) => signal.with_decision_available_at(at)?,
+            None => signal,
+        };
         let signal = match value.explanation {
             Some(explanation) => signal.with_explanation(explanation)?,
             None => signal,
@@ -497,6 +512,7 @@ pub struct Signal {
     trace_id: String,
     occurred_at: OffsetDateTime,
     received_at: OffsetDateTime,
+    decision_available_at: Option<OffsetDateTime>,
     payload: Payload,
     explanation: Option<Explanation>,
     source_generation: Option<SourceGeneration>,
@@ -662,10 +678,40 @@ impl Signal {
             trace_id,
             occurred_at,
             received_at,
+            decision_available_at: None,
             payload,
             explanation: None,
             source_generation: None,
         })
+    }
+
+    pub fn with_decision_available_at(mut self, at: OffsetDateTime) -> Result<Self, DeliveryError> {
+        if self.mode != Mode::Live
+            || self.decision_available_at.is_some()
+            || !utc(at)
+            || at < self.occurred_at
+            || at < self.received_at
+            || self.payload.common().venue != MarketVenue::Bybit
+        {
+            return Err(DeliveryError::Invalid("decision_available_at"));
+        }
+        match &self.payload {
+            Payload::FlowBurst(data)
+                if self.occurred_at - self.received_at
+                    <= time::Duration::milliseconds(i64::from(data.window_ms)) => {}
+            Payload::LargeTrade(_) if self.received_at >= self.occurred_at => {}
+            _ => return Err(DeliveryError::Invalid("decision_available_at")),
+        }
+        self.decision_available_at = Some(at);
+        Ok(self)
+    }
+
+    pub fn decision_available_at(&self) -> Option<OffsetDateTime> {
+        self.decision_available_at
+    }
+
+    pub(crate) fn delivery_available_at(&self) -> OffsetDateTime {
+        self.decision_available_at.unwrap_or(self.received_at)
     }
 
     pub fn with_explanation(mut self, explanation: Explanation) -> Result<Self, DeliveryError> {
@@ -695,7 +741,7 @@ impl Signal {
                     .is_some_and(|reason| !identifier(reason))
                 || source
                     .last_successful_frame
-                    .is_some_and(|at| !utc(at) || at > self.received_at)
+                    .is_some_and(|at| !utc(at) || at > self.delivery_available_at())
                 || (source.quality == DataQuality::Complete
                     && source.last_successful_frame.is_none())
                 || explanation.source_states[..index].iter().any(|previous| {
@@ -776,6 +822,7 @@ impl Signal {
             trace_id: self.trace_id.clone(),
             occurred_at: self.occurred_at,
             received_at: self.received_at,
+            decision_available_at: self.decision_available_at,
             payload: self.payload.clone(),
             explanation: self.explanation.clone(),
             source_generation: self.source_generation,

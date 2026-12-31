@@ -360,6 +360,7 @@ pub fn replay_research_with_archives(
     let mut listener = None;
     let mut legacy = false;
     let mut without_facts = false;
+    let mut without_exact_times = false;
     let origin = std::time::Instant::now();
     let mut observations = Vec::new();
     let mut transitions = Vec::new();
@@ -372,7 +373,11 @@ pub fn replay_research_with_archives(
         let record = match entry {
             format::Entry::Header(header) => {
                 legacy = header.engine == format::LEGACY_ENGINE;
-                without_facts = header.engine != format::ENGINE;
+                without_facts = matches!(
+                    header.engine.as_str(),
+                    format::LEGACY_ENGINE | format::PREVIOUS_ENGINE
+                );
+                without_exact_times = header.engine == format::FACTS_ENGINE;
                 let profiles = profile_map(header.profiles)?;
                 listener = Some(crate::IngestListener::new(Arc::new(
                     crate::IngestHandler::new(profiles),
@@ -397,6 +402,14 @@ pub fn replay_research_with_archives(
         if without_facts {
             for observation in &mut result.research_observations {
                 observation.facts = None;
+            }
+        } else if without_exact_times {
+            for observation in &mut result.research_observations {
+                if let Some(facts) = &mut observation.facts {
+                    facts.decision_at = None;
+                    facts.window.largest_trade_received_at = None;
+                    facts.window.last_included_received_at = None;
+                }
             }
         }
         let digest = if legacy && !result.research_observations.is_empty() {
