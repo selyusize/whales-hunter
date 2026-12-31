@@ -13,7 +13,8 @@ pub use bootstrap::{
 };
 pub use config::{RecorderConfig, Venue, health_path};
 pub use event_register::record as record_with_listener;
-pub use infrastructure::archive::writer::RawFrame;
+pub use infrastructure::archive::{reader::RawSegmentEvidence, writer::RawFrame};
+pub use infrastructure::journal::evidence::{ObservationEvidence, VerifiedEvidence};
 pub use infrastructure::{archive::reader::read_segment, bybit::socket::record};
 pub use listener::observation::receive_frame::handler::Listener as IngestListener;
 pub use observation::command::ingest::{command::IngestResult, handler::Handler as IngestHandler};

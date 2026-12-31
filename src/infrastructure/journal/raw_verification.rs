@@ -2,7 +2,10 @@ use super::format;
 use crate::{
     Error, InstrumentKey, MarketEvent, MarketVenue, RawFrame, Venue,
     infrastructure::{
-        archive::{reader::read_verified_segment, replay::ArchiveReplay},
+        archive::{
+            reader::{RawSegmentEvidence, read_verified_segment},
+            replay::ArchiveReplay,
+        },
         bybit::{
             control::{ARCHIVE_ADAPTER_SUFFIX, Control, Response},
             decode::decode,
@@ -65,6 +68,13 @@ pub(crate) struct Report {
     pub gaps: u64,
     pub dynamic_frames: Option<u64>,
     pub dynamic_acks: Option<u64>,
+    pub archive: Option<VerifiedArchive>,
+}
+
+pub(crate) struct VerifiedArchive {
+    pub session_id: Uuid,
+    pub raw_session_sha256: String,
+    pub segments: Vec<RawSegmentEvidence>,
 }
 
 fn reference(event: &MarketEvent) -> Reference {
@@ -227,6 +237,7 @@ impl Capture {
             gaps,
             dynamic_frames: None,
             dynamic_acks: None,
+            archive: None,
         })
     }
 
@@ -266,6 +277,8 @@ impl Capture {
         let parse = socket::protocol().parse;
         let mut digest = Sha256::new();
         let count = paths.len();
+        let mut segments = Vec::with_capacity(count);
+        let mut segment_keys = HashSet::with_capacity(count);
         for (index, path) in paths.into_iter().enumerate() {
             let segment = read_verified_segment(&path)?;
             let end = if index + 1 == count {
@@ -273,9 +286,13 @@ impl Capture {
             } else {
                 "rotation"
             };
-            if segment.end != end || segment.frames.is_empty() {
+            if segment.end != end
+                || segment.frames.is_empty()
+                || !segment_keys.insert(segment.evidence.key.clone())
+            {
                 return Err(Error::Integrity);
             }
+            segments.push(segment.evidence);
             for frame in segment.frames {
                 if !matches!(frame.venue, Venue::Bybit)
                     || frame.session_id != session
@@ -316,6 +333,11 @@ impl Capture {
             gaps: 0,
             dynamic_frames: Some(cursor),
             dynamic_acks: Some(acks),
+            archive: Some(VerifiedArchive {
+                session_id: session,
+                raw_session_sha256: frames_sha256,
+                segments,
+            }),
         })
     }
 

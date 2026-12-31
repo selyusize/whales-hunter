@@ -428,10 +428,18 @@ fn scan_files(
     Ok(manifest)
 }
 
+pub(crate) struct ReplayProof {
+    pub records: u64,
+    pub final_sha256: String,
+    pub profile_sha256: String,
+    pub journal_sha256: String,
+    pub managed_key: Option<String>,
+}
+
 pub(crate) fn replay(
     path: &Path,
     consume: impl FnMut(format::Entry) -> Result<(), Error>,
-) -> Result<(u64, String, String), Error> {
+) -> Result<ReplayProof, Error> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -453,11 +461,13 @@ pub(crate) fn replay(
     if manifest.version == 2 && expected.is_none() {
         return Err(Error::Integrity);
     }
-    Ok((
-        manifest.records,
-        manifest.chain_sha256,
-        manifest.profile_sha256,
-    ))
+    Ok(ReplayProof {
+        records: manifest.records,
+        final_sha256: manifest.chain_sha256,
+        profile_sha256: manifest.profile_sha256,
+        journal_sha256: manifest.sha256,
+        managed_key: expected.map(|manifest| manifest.key),
+    })
 }
 
 fn publish(path: &Path, manifest: &JournalManifest) -> Result<(), Error> {

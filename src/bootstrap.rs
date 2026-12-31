@@ -342,6 +342,8 @@ pub struct JournalReplayReport {
     pub dynamic_raw_frames_verified: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic_raw_acks_verified: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_evidence: Option<crate::VerifiedEvidence>,
     pub observations: Vec<crate::ResearchObservation>,
     pub transitions: Vec<JournalTransition>,
 }
@@ -364,109 +366,126 @@ pub fn replay_research_with_archives(
     let verify_raw = !segments.is_empty();
     let mut raw = infrastructure::journal::raw_verification::Capture::default();
     let mut transport = infrastructure::journal::transport::Proof::default();
-    let (records, final_sha256, profile_sha256) =
-        infrastructure::archive::journal_catalog::replay(&path, |entry| {
-            let record = match entry {
-                format::Entry::Header(header) => {
-                    legacy = header.engine == format::LEGACY_ENGINE;
-                    let profiles = profile_map(header.profiles)?;
-                    listener = Some(crate::IngestListener::new(Arc::new(
-                        crate::IngestHandler::new(profiles),
-                    )));
-                    return Ok(());
-                }
-                format::Entry::Footer(_) => return Ok(()),
-                format::Entry::Record(record) => record,
-            };
-            let listener = listener.as_ref().ok_or(Error::Integrity)?;
-            if verify_raw {
-                raw.observe(&record.input)?;
-            }
-            if transport.observe(&record.input, origin)? {
-                if format::digest(&())? != record.result_sha256 {
-                    return Err(Error::Integrity);
-                }
+    let mut evidence = infrastructure::journal::evidence::Capture::default();
+    let proof = infrastructure::archive::journal_catalog::replay(&path, |entry| {
+        let record = match entry {
+            format::Entry::Header(header) => {
+                legacy = header.engine == format::LEGACY_ENGINE;
+                let profiles = profile_map(header.profiles)?;
+                listener = Some(crate::IngestListener::new(Arc::new(
+                    crate::IngestHandler::new(profiles),
+                )));
                 return Ok(());
             }
-            let result = listener.listen(record.input.restore(origin)?)?;
-            let digest = if legacy && !result.research_observations.is_empty() {
-                // Проверяем прежнюю форму результата. Изменившиеся расчёты
-                // по-прежнему дают ошибку, повтор не подменяет исходное решение.
-                let mut original = result.clone();
-                for row in &mut original.research_observations {
-                    if let Some(assessment) = &mut row.impact {
-                        assessment.timing = None;
-                    }
-                }
-                format::digest(&original)?
-            } else {
-                format::digest(&result)?
-            };
-            if digest != record.result_sha256 {
-                return Err(Error::Archive(format!(
-                    "Результат replay отличается на записи {}",
-                    record.sequence
-                )));
+            format::Entry::Footer(_) => return Ok(()),
+            format::Entry::Record(record) => record,
+        };
+        let listener = listener.as_ref().ok_or(Error::Integrity)?;
+        if verify_raw {
+            raw.observe(&record.input)?;
+        }
+        if transport.observe(&record.input, origin)? {
+            if format::digest(&())? != record.result_sha256 {
+                return Err(Error::Integrity);
             }
-            if observations
-                .len()
-                .saturating_add(result.research_observations.len())
-                > format::MAX_OBSERVATIONS
-            {
+            return Ok(());
+        }
+        let evidence_record = verify_raw.then(|| record.clone());
+        let result = listener.listen(record.input.restore(origin)?)?;
+        let digest = if legacy && !result.research_observations.is_empty() {
+            // Проверяем прежнюю форму результата. Изменившиеся расчёты
+            // по-прежнему дают ошибку, повтор не подменяет исходное решение.
+            let mut original = result.clone();
+            for row in &mut original.research_observations {
+                if let Some(assessment) = &mut row.impact {
+                    assessment.timing = None;
+                }
+            }
+            format::digest(&original)?
+        } else {
+            format::digest(&result)?
+        };
+        if digest != record.result_sha256 {
+            return Err(Error::Archive(format!(
+                "Результат replay отличается на записи {}",
+                record.sequence
+            )));
+        }
+        if observations
+            .len()
+            .saturating_add(result.research_observations.len())
+            > format::MAX_OBSERVATIONS
+        {
+            return Err(Error::Capacity);
+        }
+        if let Some(record) = evidence_record {
+            evidence.observe(&record, &result)?;
+        }
+        let readiness = (result.detectors, result.named_detectors.clone());
+        let detectors_changed =
+            detector_states.insert(result.key.clone(), readiness.clone()) != Some(readiness);
+        if result.changed
+            || detectors_changed
+            || result.reason.is_some()
+            || !result.profile_errors.is_empty()
+            || result.request_book_recovery
+            || result.request_trade_reconnect
+            || result.research_late_trade
+        {
+            if transitions.len() >= format::MAX_OBSERVATIONS {
                 return Err(Error::Capacity);
             }
-            let readiness = (result.detectors, result.named_detectors.clone());
-            let detectors_changed =
-                detector_states.insert(result.key.clone(), readiness.clone()) != Some(readiness);
-            if result.changed
-                || detectors_changed
-                || result.reason.is_some()
-                || !result.profile_errors.is_empty()
-                || result.request_book_recovery
-                || result.request_trade_reconnect
-                || result.research_late_trade
-            {
-                if transitions.len() >= format::MAX_OBSERVATIONS {
-                    return Err(Error::Capacity);
-                }
-                transitions.push(JournalTransition {
-                    sequence: record.sequence,
-                    key: result.key,
-                    session_id: result.session_id,
-                    transport_ready: result.transport_ready,
-                    book_quality: result.book_quality,
-                    trades_quality: result.trades_quality,
-                    ticker_quality: result.ticker_quality,
-                    liquidation_quality: result.liquidation_quality,
-                    heartbeat_quality: result.heartbeat_quality,
-                    flow_usable: result.flow_usable,
-                    book_usable: result.book_usable,
-                    request_book_recovery: result.request_book_recovery,
-                    request_trade_reconnect: result.request_trade_reconnect,
-                    detectors: result.detectors,
-                    named_detectors: result.named_detectors,
-                    profile_errors: result.profile_errors,
-                    late_trade: result.research_late_trade,
-                    reason: result.reason,
-                });
-            }
-            observations.extend(result.research_observations);
-            Ok(())
-        })?;
-    let raw = verify_raw
+            transitions.push(JournalTransition {
+                sequence: record.sequence,
+                key: result.key,
+                session_id: result.session_id,
+                transport_ready: result.transport_ready,
+                book_quality: result.book_quality,
+                trades_quality: result.trades_quality,
+                ticker_quality: result.ticker_quality,
+                liquidation_quality: result.liquidation_quality,
+                heartbeat_quality: result.heartbeat_quality,
+                flow_usable: result.flow_usable,
+                book_usable: result.book_usable,
+                request_book_recovery: result.request_book_recovery,
+                request_trade_reconnect: result.request_trade_reconnect,
+                detectors: result.detectors,
+                named_detectors: result.named_detectors,
+                profile_errors: result.profile_errors,
+                late_trade: result.research_late_trade,
+                reason: result.reason,
+            });
+        }
+        observations.extend(result.research_observations);
+        Ok(())
+    })?;
+    let mut raw = verify_raw
         .then(|| raw.verify(segments, origin))
+        .transpose()?;
+    let verified_evidence = raw
+        .as_mut()
+        .and_then(|report| report.archive.take())
+        .map(|archive| {
+            evidence.finish(
+                archive,
+                proof.journal_sha256,
+                proof.managed_key,
+                observations.len(),
+            )
+        })
         .transpose()?;
     Ok(JournalReplayReport {
         version: format::VERSION,
-        records,
-        profile_sha256,
-        final_sha256,
+        records: proof.records,
+        profile_sha256: proof.profile_sha256,
+        final_sha256: proof.final_sha256,
         transport_commands_sent: transport.has_commands().then_some(transport.sent),
         transport_commands_acknowledged: transport.has_commands().then_some(transport.acknowledged),
         raw_events_verified: raw.as_ref().map(|report| report.events),
         raw_gaps_observed: raw.as_ref().map(|report| report.gaps),
         dynamic_raw_frames_verified: raw.as_ref().and_then(|report| report.dynamic_frames),
         dynamic_raw_acks_verified: raw.as_ref().and_then(|report| report.dynamic_acks),
+        verified_evidence,
         observations,
         transitions,
     })

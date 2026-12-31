@@ -9,9 +9,19 @@ use std::{
     path::Path,
 };
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct RawSegmentEvidence {
+    pub key: String,
+    pub sha256: String,
+    pub stored_bytes: u64,
+    pub first_frame: u64,
+    pub last_frame: u64,
+}
+
 pub(crate) struct VerifiedSegment {
     pub frames: Vec<RawFrame>,
     pub end: String,
+    pub evidence: RawSegmentEvidence,
 }
 
 pub fn read_segment(path: &Path) -> Result<Vec<RawFrame>, Error> {
@@ -94,5 +104,12 @@ pub(super) fn decode_segment(manifest: Manifest, data: &[u8]) -> Result<Verified
     Ok(VerifiedSegment {
         frames,
         end: manifest.end,
+        evidence: RawSegmentEvidence {
+            key: manifest.key,
+            sha256: manifest.sha256,
+            stored_bytes: manifest.stored_bytes,
+            first_frame: manifest.first,
+            last_frame: manifest.last,
+        },
     })
 }

@@ -26,7 +26,7 @@ pub struct Header {
     pub profiles_sha256: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub sequence: u64,

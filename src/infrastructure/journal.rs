@@ -1,3 +1,4 @@
+pub mod evidence;
 pub mod format;
 pub(crate) mod raw_verification;
 pub mod reader;

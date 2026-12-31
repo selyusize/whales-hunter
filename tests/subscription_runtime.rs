@@ -97,8 +97,9 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
             tick_size: None,
         },
     )])?;
-    let journal_path = dir.path().join("runtime.ndjson");
-    let journal = JournalWriter::create(&journal_path, vec![], 1_000_000, Instant::now())?;
+    let journal_path = dir.path().join("runtime.control.ndjson");
+    let journal =
+        JournalWriter::create_rotating(&journal_path, vec![], 1_000_000, 4096, Instant::now())?;
     let (snapshot_tx, snapshots) = mpsc::channel(8);
     let (notices, mut rx) = mpsc::channel(64);
     let task = tokio::spawn(run_bybit_application(
@@ -216,13 +217,46 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
         ))
         .await?;
     candidates(&mut rx, &[("one", 3), ("two", 2)]).await;
+    let warmup_ms = wall();
+    socket.send(Message::text(json!({"topic":"publicTrade.BTCUSDT","ts":warmup_ms,"data":[trade("warmup3",warmup_ms),trade("warmup4",warmup_ms)]}).to_string())).await?;
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    let second_ms = wall();
+    socket.send(Message::text(json!({"topic":"publicTrade.BTCUSDT","ts":second_ms,"data":[trade("second",second_ms)]}).to_string())).await?;
+    let second = timeout(Duration::from_secs(4), async {
+        while let Some(notice) = rx.recv().await {
+            if let ApplicationNotice::Research(observation) = notice {
+                return observation;
+            }
+        }
+        panic!("no observation for second generation");
+    })
+    .await?;
+    assert_ne!(second.id, observation.id);
+    assert_ne!(second.activation_id, observation.activation_id);
+
     socket
         .send(Message::text(json!({"op":"pong"}).to_string()))
         .await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     shutdown_tx.send(true)?;
     task.await??;
-    let journal_rows: Vec<Value> = std::fs::read_to_string(&journal_path)?
+    let mut parts = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("runtime.control.ndjson")
+        })
+        .collect::<Vec<_>>();
+    parts.sort();
+    assert!(parts.len() > 1);
+    let mut journal_bytes = Vec::new();
+    for part in parts {
+        journal_bytes.extend(std::fs::read(part)?);
+    }
+    let journal_rows: Vec<Value> = std::str::from_utf8(&journal_bytes)?
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
@@ -287,18 +321,81 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
         );
     }
     let verified = replay_research_with_archives(journal_path.clone(), segments.clone())?;
-    assert_eq!(verified.raw_events_verified, Some(5));
+    assert_eq!(verified.raw_events_verified, Some(8));
     assert_eq!(verified.raw_gaps_observed, Some(0));
     assert_eq!(
         serde_json::to_value(&verified.observations)?,
-        serde_json::to_value([observation.as_ref()])?
+        serde_json::to_value([observation.as_ref(), second.as_ref()])?
     );
     assert_eq!(
         verified.dynamic_raw_frames_verified,
         Some(frames.len() as u64)
     );
     assert_eq!(verified.dynamic_raw_acks_verified, Some(3));
-    assert_eq!(frames.len(), 12);
+    assert_eq!(frames.len(), 14);
+    let index = serde_json::to_value(&verified)?["verified_evidence"].clone();
+    assert_eq!(
+        index["session_id"],
+        serde_json::to_value(frames[0].session_id)?
+    );
+    assert_eq!(index["journal_key"], "live/runtime.control.ndjson");
+    let entries = index["observations"]
+        .as_array()
+        .expect("verified observation index");
+    assert_eq!(entries.len(), 2);
+    let evidence = &entries[0];
+    assert_eq!(evidence["observation_id"], observation.id);
+    assert_eq!(
+        evidence["activation_id"],
+        serde_json::to_value(observation.activation_id)?
+    );
+    assert_eq!(evidence["profile_name"], "flow");
+    assert_eq!(evidence["raw_first_frame"], 1);
+    assert_eq!(evidence["generation_first_frame"], 2);
+    assert_eq!(evidence["raw_last_frame"], 6);
+    let second_evidence = &entries[1];
+    assert_eq!(second_evidence["observation_id"], second.id);
+    assert_eq!(
+        second_evidence["activation_id"],
+        serde_json::to_value(second.activation_id)?
+    );
+    assert_eq!(second_evidence["generation_first_frame"], 11);
+    assert_eq!(second_evidence["raw_first_frame"], 1);
+    assert_eq!(second_evidence["raw_last_frame"], 13);
+    assert_ne!(evidence["generation_id"], second_evidence["generation_id"]);
+    assert_eq!(
+        index["journal_sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&journal_bytes))
+    );
+    let segment = &index["segments"][0];
+    assert_eq!(
+        segment["sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(
+            &segments[0]
+        )?))
+    );
+    assert_eq!(segment["first_frame"], 1);
+    assert_eq!(segment["last_frame"], 14);
+
+    let decision = evidence["decision_sequence"].as_u64().unwrap();
+    let row = &journal_rows[decision as usize];
+    assert_eq!(row["data"]["sha256"], evidence["decision_sha256"]);
+    assert_eq!(row["data"]["result_sha256"], evidence["result_sha256"]);
+    let activation = &journal_rows[evidence["activation_sequence"].as_u64().unwrap() as usize];
+    assert_eq!(
+        activation["data"]["input"]["activation_id"],
+        evidence["activation_id"]
+    );
+    assert_eq!(activation["data"]["input"]["config"], evidence["profile"]);
+    assert_eq!(index["segments"].as_array().unwrap().len(), segments.len());
+    assert_eq!(
+        index["raw_session_sha256"],
+        journal_rows
+            .iter()
+            .find(|row| row["data"]["input"]["kind"] == "transport_closed")
+            .unwrap()["data"]["input"]["frames_sha256"]
+    );
+
     let copies = tempfile::tempdir()?;
     let split = frames.len() / 2;
     let prefix = write_archive_fixture(
@@ -314,6 +411,24 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
     let rotated =
         replay_research_with_archives(journal_path.clone(), vec![prefix.clone(), suffix.clone()])?;
     assert_eq!(rotated.final_sha256, verified.final_sha256);
+    let rotated_index = serde_json::to_value(&rotated)?["verified_evidence"].clone();
+    assert_eq!(rotated_index["observations"], index["observations"]);
+    assert_eq!(
+        rotated_index["raw_session_sha256"],
+        index["raw_session_sha256"]
+    );
+    assert_eq!(rotated_index["segments"].as_array().unwrap().len(), 2);
+    let collision_dir = tempfile::tempdir()?;
+    let collision = write_archive_fixture(
+        collision_dir.path().join("prefix.zst"),
+        &frames[split..],
+        "shutdown",
+    )?;
+    assert!(
+        replay_research_with_archives(journal_path.clone(), vec![prefix.clone(), collision])
+            .is_err()
+    );
+
     assert_eq!(
         rotated.dynamic_raw_frames_verified,
         verified.dynamic_raw_frames_verified
@@ -368,9 +483,10 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
     assert_eq!(replay.transport_commands_sent, Some(3));
     assert_eq!(replay.transport_commands_acknowledged, Some(3));
     assert!(replay.raw_events_verified.is_none());
+    assert!(serde_json::to_value(&replay)?["verified_evidence"].is_null());
     assert_eq!(
         serde_json::to_value(&replay.observations)?,
-        serde_json::to_value([observation])?
+        serde_json::to_value([observation, second])?
     );
     assert!(
         replay
