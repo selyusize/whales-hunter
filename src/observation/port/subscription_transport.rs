@@ -32,6 +32,8 @@ pub enum TransportNotice {
     },
     Closed {
         session: Uuid,
+        last_frame: u64,
+        frames_sha256: String,
         reason: &'static str,
     },
 }

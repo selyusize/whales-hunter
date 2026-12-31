@@ -10,7 +10,7 @@ use tokio::{
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use whales::{
     FlowProfile, InstrumentKey, JournalWriter, MarketKind, MarketVenue, RecorderConfig,
-    ResearchProfile, Venue, replay_research,
+    ResearchProfile, Venue, replay_research, replay_research_with_archives,
     subscriptions::{
         ApplicationNotice, Declaration, Principal, ProfileCatalog, PutRequest,
         run_bybit_application,
@@ -121,6 +121,9 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
             .is_err()
     );
     socket
+        .send(Message::text(include_str!("fixtures/bybit-trade.json")))
+        .await?;
+    socket
         .send(Message::text(
             json!({"op":"subscribe","success":true,"req_id":wire["req_id"]}).to_string(),
         ))
@@ -180,11 +183,23 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
     )?;
     assert_eq!(wire2["op"], "unsubscribe");
     socket
+        .send(Message::text(include_str!("fixtures/bybit-trade.json")))
+        .await?;
+    socket
         .send(Message::text(
             json!({"op":"unsubscribe","success":true,"req_id":wire2["req_id"]}).to_string(),
         ))
         .await?;
     candidates(&mut rx, &[("one", 2), ("two", 2)]).await;
+    socket
+        .send(Message::text(include_str!("fixtures/bybit-trade.json")))
+        .await?;
+    // A repeated ACK for the completed unsubscribe is stale.
+    socket
+        .send(Message::text(
+            json!({"op":"unsubscribe","success":true,"req_id":wire2["req_id"]}).to_string(),
+        ))
+        .await?;
     let one_on = declaration(Some(&one_off), "one", 2, true);
     snapshot_tx.send(vec![one_on, two_off]).await?;
     let wire3: Value = serde_json::from_str(
@@ -201,6 +216,10 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
         ))
         .await?;
     candidates(&mut rx, &[("one", 3), ("two", 2)]).await;
+    socket
+        .send(Message::text(json!({"op":"pong"}).to_string()))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     shutdown_tx.send(true)?;
     task.await??;
     let journal_rows: Vec<Value> = std::fs::read_to_string(&journal_path)?
@@ -212,7 +231,7 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
         .map(|entry| entry.path())
         .filter(|p| p.extension().is_some_and(|ext| ext == "zst"))
         .collect::<Vec<_>>();
-    let frames = segments
+    let mut frames = segments
         .iter()
         .map(|p| whales::read_segment(p))
         .collect::<Result<Vec<_>, _>>()?
@@ -267,6 +286,84 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
             boundary["received_at"]
         );
     }
+    let verified = replay_research_with_archives(journal_path.clone(), segments.clone())?;
+    assert_eq!(verified.raw_events_verified, Some(5));
+    assert_eq!(verified.raw_gaps_observed, Some(0));
+    assert_eq!(
+        serde_json::to_value(&verified.observations)?,
+        serde_json::to_value([observation.as_ref()])?
+    );
+    assert_eq!(
+        verified.dynamic_raw_frames_verified,
+        Some(frames.len() as u64)
+    );
+    assert_eq!(verified.dynamic_raw_acks_verified, Some(3));
+    assert_eq!(frames.len(), 12);
+    let copies = tempfile::tempdir()?;
+    let split = frames.len() / 2;
+    let prefix = write_archive_fixture(
+        copies.path().join("prefix.zst"),
+        &frames[..split],
+        "rotation",
+    )?;
+    let suffix = write_archive_fixture(
+        copies.path().join("suffix.zst"),
+        &frames[split..],
+        "shutdown",
+    )?;
+    let rotated =
+        replay_research_with_archives(journal_path.clone(), vec![prefix.clone(), suffix.clone()])?;
+    assert_eq!(rotated.final_sha256, verified.final_sha256);
+    assert_eq!(
+        rotated.dynamic_raw_frames_verified,
+        verified.dynamic_raw_frames_verified
+    );
+    assert!(
+        replay_research_with_archives(journal_path.clone(), vec![suffix.clone(), prefix.clone()])
+            .is_err()
+    );
+    assert!(replay_research_with_archives(journal_path.clone(), vec![suffix]).is_err());
+    assert!(
+        replay_research_with_archives(journal_path.clone(), vec![prefix.clone(), prefix]).is_err()
+    );
+    // Re-hashing a tail that omits only the last ignored pong must not appear complete.
+    assert_eq!(
+        serde_json::from_str::<Value>(&frames.last().unwrap().payload)?["op"],
+        "pong"
+    );
+    let shortened = write_archive_fixture(
+        copies.path().join("short.zst"),
+        &frames[..frames.len() - 1],
+        "shutdown",
+    )?;
+    assert!(replay_research_with_archives(journal_path.clone(), vec![shortened]).is_err());
+    // A re-hashed change to a discarded frame must also be detected.
+    let original = frames[0].payload.clone();
+    let mut changed: Value = serde_json::from_str(&original)?;
+    changed["data"][0]["p"] = json!("99999");
+    frames[0].payload = changed.to_string();
+    let changed_archive = write_archive_fixture(
+        copies.path().join("discarded-changed.zst"),
+        &frames,
+        "shutdown",
+    )?;
+    assert!(
+        replay_research_with_archives(journal_path.clone(), vec![changed_archive]).is_err(),
+        "discarded data must be bound to the journal"
+    );
+    frames[0].payload = original;
+    // A valid compressed file and hash are insufficient if the actual ACK disagrees.
+    let raw_ack = frames
+        .iter_mut()
+        .find(|frame| {
+            serde_json::from_str::<Value>(&frame.payload).is_ok_and(|v| v["op"] == "subscribe")
+        })
+        .unwrap();
+    let mut wrong: Value = serde_json::from_str(&raw_ack.payload)?;
+    wrong["success"] = json!(false);
+    raw_ack.payload = wrong.to_string();
+    let forged = write_archive_fixture(copies.path().join("wrong-ack.zst"), &frames, "shutdown")?;
+    assert!(replay_research_with_archives(journal_path.clone(), vec![forged]).is_err());
     let replay = replay_research(journal_path)?;
     assert_eq!(replay.transport_commands_sent, Some(3));
     assert_eq!(replay.transport_commands_acknowledged, Some(3));
@@ -1005,5 +1102,153 @@ async fn wire_command_without_ack_is_recorded_but_not_applied()
     assert!(replay.observations.is_empty());
     assert!(replay.transitions.is_empty());
     drop(shutdown_tx);
+    Ok(())
+}
+
+fn write_archive_fixture(
+    path: std::path::PathBuf,
+    frames: &[whales::RawFrame],
+    end: &str,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    let mut raw = Vec::new();
+    for frame in frames {
+        serde_json::to_writer(&mut raw, frame)?;
+        raw.push(b'\n');
+    }
+    let bytes = zstd::encode_all(raw.as_slice(), 3)?;
+    std::fs::write(&path, &bytes)?;
+    std::fs::write(
+        path.with_extension("json"),
+        serde_json::to_vec(&json!({
+            "session_id":frames[0].session_id,
+            "first":frames[0].sequence,
+            "last":frames.last().unwrap().sequence,
+            "bytes":raw.len(),
+            "sha256":hex::encode(Sha256::digest(&bytes)),
+            "end":end
+        }))?,
+    )?;
+    Ok(path)
+}
+
+#[tokio::test]
+async fn dynamic_raw_verification_isolates_interleaved_instruments_and_pending_unsubscribe()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Bybit,
+        format!("ws://{}", tcp.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let trained = now.div_euclid(86_400_000) * 86_400_000;
+    let catalog = ProfileCatalog::new(
+        ["BTCUSDT", "ETHUSDT"]
+            .into_iter()
+            .map(|symbol| {
+                (
+                    "flow".into(),
+                    ResearchProfile {
+                        flow: FlowProfile {
+                            key: InstrumentKey {
+                                venue: MarketVenue::Bybit,
+                                market: MarketKind::LinearPerpetual,
+                                symbol: symbol.into(),
+                            },
+                            duration_ms: 1000,
+                            step_ms: 1000,
+                            trained_until_ms: trained,
+                            available_at_ms: trained,
+                            single: None,
+                            net: Some(Decimal::ONE),
+                        },
+                        tick_size: None,
+                    },
+                )
+            })
+            .collect(),
+    )?;
+    let path = dir.path().join("two-symbols.ndjson");
+    let journal = JournalWriter::create(&path, vec![], 1_000_000, Instant::now())?;
+    let (tx, snapshots) = mpsc::channel(8);
+    let (notices, mut rx) = mpsc::channel(64);
+    let task = tokio::spawn(run_bybit_application(
+        config, catalog, snapshots, journal, notices,
+    ));
+    let mut socket = accept_async(timeout(Duration::from_secs(3), tcp.accept()).await??.0).await?;
+    let btc = declaration(None, "btc", 0, true);
+    let input: PutRequest = serde_json::from_value(
+        json!({"expected_revision":0,"spec":{"enabled":true,"venue":"bybit","market":"linear","symbols":["ETHUSDT"],"profile":"flow","events":["observation.flow_burst.v1"],"required_quality":"complete","max_age_ms":2000}}),
+    )?;
+    let eth = Declaration::next(
+        None,
+        &Principal::new("eth".into(), false)?,
+        "eth",
+        0,
+        input.spec,
+    )?;
+    tx.send(vec![btc.clone(), eth.clone()]).await?;
+    let first: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .unwrap()?
+            .to_text()?,
+    )?;
+    let second: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .unwrap()?
+            .to_text()?,
+    )?;
+    let (btc_wire, eth_wire) = if first["args"][0] == "publicTrade.BTCUSDT" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(btc_wire["args"][0], "publicTrade.BTCUSDT");
+    assert_eq!(eth_wire["args"][0], "publicTrade.ETHUSDT");
+    let trade = |symbol: &str, id: &str| {
+        Message::text(json!({"topic":format!("publicTrade.{symbol}"),"ts":now,"data":[{"i":id,"T":now,"s":symbol,"S":"Buy","p":"100","v":"1","BT":false}]}).to_string())
+    };
+    let ack = |wire: &Value| {
+        Message::text(json!({"op":wire["op"],"success":true,"req_id":wire["req_id"]}).to_string())
+    };
+    socket.send(trade("BTCUSDT", "before-btc-ack")).await?;
+    socket.send(ack(&eth_wire)).await?;
+    socket.send(trade("ETHUSDT", "eth-active")).await?;
+    socket.send(ack(&btc_wire)).await?;
+    socket.send(trade("BTCUSDT", "btc-active")).await?;
+    socket.send(ack(&eth_wire)).await?;
+    candidates(&mut rx, &[("btc", 1), ("eth", 1)]).await;
+    tx.send(vec![declaration(Some(&btc), "btc", 1, false), eth])
+        .await?;
+    let unsub: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .unwrap()?
+            .to_text()?,
+    )?;
+    assert_eq!(unsub["op"], "unsubscribe");
+    assert_eq!(unsub["args"][0], "publicTrade.BTCUSDT");
+    socket.send(trade("BTCUSDT", "pending-unsubscribe")).await?;
+    socket.send(trade("ETHUSDT", "eth-still-active")).await?;
+    socket.send(ack(&unsub)).await?;
+    candidates(&mut rx, &[("btc", 2), ("eth", 1)]).await;
+    shutdown_tx.send(true)?;
+    task.await??;
+    let paths = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|p| p.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "zst"))
+        .collect::<Vec<_>>();
+    let proof = replay_research_with_archives(path, paths)?;
+    assert_eq!(proof.raw_events_verified, Some(3));
+    assert_eq!(proof.dynamic_raw_frames_verified, Some(9));
+    assert_eq!(proof.dynamic_raw_acks_verified, Some(3));
+    assert_eq!(proof.raw_gaps_observed, Some(0));
     Ok(())
 }

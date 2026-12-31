@@ -16,6 +16,7 @@ use crate::{
     },
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -55,11 +56,12 @@ pub(crate) async fn run(
     let final_status = feedback.clone();
     let worker = tokio::task::spawn_blocking(move || -> Result<_, Error> {
         let mut control = Control::new(session_id);
+        let mut raw_digest = Sha256::new();
         let mut failure = None;
         while let Some(input) = rx.blocking_recv() {
             let frame = match input {
                 Input::Frame(frame, at) => {
-                    writer.append(&frame)?;
+                    writer.append_hashed(&frame, &mut raw_digest)?;
                     recorded.store(true, Ordering::Release);
                     Some((frame, at))
                 }
@@ -212,9 +214,9 @@ pub(crate) async fn run(
                 feedback.send_modify(|s| s.control_failure = Some(reason));
             }
         }
-        Ok(writer)
+        Ok((writer, hex::encode(raw_digest.finalize())))
     });
-    let (reason, _) = session::receive(
+    let (reason, last_frame) = session::receive(
         &mut config,
         &protocol,
         session_id,
@@ -228,12 +230,14 @@ pub(crate) async fn run(
     config.ready.store(false, Ordering::Release);
     let result = worker.await;
     config.recorded.store(false, Ordering::Release);
-    let mut writer = result??;
+    let (mut writer, frames_sha256) = result??;
     let reason = final_status.borrow().control_failure.unwrap_or(reason);
     tokio::task::spawn_blocking(move || writer.close(reason)).await??;
     notices
         .try_send(TransportNotice::Closed {
             session: session_id,
+            last_frame,
+            frames_sha256,
             reason,
         })
         .map_err(|_| Error::Integrity)?;

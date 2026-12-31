@@ -62,6 +62,22 @@ impl Writer {
     }
 
     pub fn append(&mut self, frame: &RawFrame) -> Result<Offset, Error> {
+        self.append_inner(frame, None)
+    }
+
+    pub fn append_hashed(
+        &mut self,
+        frame: &RawFrame,
+        digest: &mut Sha256,
+    ) -> Result<Offset, Error> {
+        self.append_inner(frame, Some(digest))
+    }
+
+    fn append_inner(
+        &mut self,
+        frame: &RawFrame,
+        digest: Option<&mut Sha256>,
+    ) -> Result<Offset, Error> {
         let mut line = serde_json::to_vec(frame)?;
         line.push(b'\n');
         if line.len() as u64 > MAX_BYTES {
@@ -148,6 +164,9 @@ impl Writer {
         segment.encoder.write_all(&line)?;
         segment.bytes += line.len() as u64;
         segment.last = frame.sequence;
+        if let Some(digest) = digest {
+            digest.update(&line);
+        }
         Ok(offset)
     }
 

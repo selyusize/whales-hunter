@@ -29,6 +29,7 @@ struct Session {
 pub(crate) struct Proof {
     sessions: HashMap<Uuid, Session>,
     legacy_boundaries: u64,
+    closed: HashMap<Uuid, u64>,
     pub sent: u64,
     pub acknowledged: u64,
 }
@@ -40,6 +41,29 @@ impl Proof {
 
     pub fn observe(&mut self, input: &CapturedInput, origin: Instant) -> Result<bool, Error> {
         match input {
+            CapturedInput::TransportClosed {
+                session_id,
+                last_frame,
+                frames_sha256,
+                reason,
+            } => {
+                if !super::format::valid_digest(frames_sha256)
+                    || session_id.is_nil()
+                    || reason.is_empty()
+                    || reason.len() > 64
+                    || !reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    || self.closed.len() >= 4096
+                    || self
+                        .sessions
+                        .get(session_id)
+                        .and_then(|session| session.last_command)
+                        .is_some_and(|(frame, _)| frame > *last_frame)
+                    || self.closed.insert(*session_id, *last_frame).is_some()
+                {
+                    return Err(Error::Integrity);
+                }
+                Ok(true)
+            }
             CapturedInput::TransportCommand {
                 key,
                 session_id,
@@ -52,6 +76,7 @@ impl Proof {
                 payload,
             } => {
                 if self.legacy_boundaries != 0
+                    || self.closed.contains_key(session_id)
                     || session_id.is_nil()
                     || request_id.is_nil()
                     || captured_at.offset() != time::UtcOffset::UTC
@@ -137,6 +162,13 @@ impl Proof {
                 received_at,
                 offset_ns,
             } => {
+                if self
+                    .closed
+                    .get(session_id)
+                    .is_some_and(|last| *frame_sequence > *last)
+                {
+                    return Err(Error::Integrity);
+                }
                 let Some(session) = self.sessions.get_mut(session_id) else {
                     if self.has_commands() {
                         return Err(Error::Integrity);

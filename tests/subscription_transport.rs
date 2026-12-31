@@ -366,6 +366,7 @@ async fn shared_demand_uses_one_real_ws_subscription_and_removes_last()
     let TransportNotice::Closed {
         session: ended,
         reason,
+        ..
     } = notice(&mut receiver).await
     else {
         panic!("no closed notice")
@@ -461,6 +462,7 @@ async fn ambiguous_ack_closes_socket_and_preserves_wire_evidence()
     let TransportNotice::Closed {
         session: ended,
         reason,
+        ..
     } = notice(&mut receiver).await
     else {
         panic!("socket not closed")
@@ -661,7 +663,7 @@ async fn missing_ack_has_bounded_timeout_without_fabricated_readiness()
         .await?;
     let result = timeout(Duration::from_secs(8), receiver.recv()).await?;
     assert!(
-        matches!(result,Some(TransportNotice::Closed{session: ended,reason:"subscription_timeout"}) if ended==session)
+        matches!(result,Some(TransportNotice::Closed{session: ended,reason:"subscription_timeout",..}) if ended==session)
     );
     assert!(!ready.load(std::sync::atomic::Ordering::Acquire));
     task.await??;

@@ -338,6 +338,10 @@ pub struct JournalReplayReport {
     pub transport_commands_acknowledged: Option<u64>,
     pub raw_events_verified: Option<u64>,
     pub raw_gaps_observed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_raw_frames_verified: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_raw_acks_verified: Option<u64>,
     pub observations: Vec<crate::ResearchObservation>,
     pub transitions: Vec<JournalTransition>,
 }
@@ -350,10 +354,6 @@ pub fn replay_research_with_archives(
     path: PathBuf,
     segments: Vec<PathBuf>,
 ) -> Result<JournalReplayReport, Error> {
-    use crate::observation::{
-        entity::archive_segment::archive_segment::Continuity,
-        port::replay_source::{ReplaySource, SourceEntry},
-    };
     use infrastructure::journal::format;
     let mut listener = None;
     let mut legacy = false;
@@ -362,42 +362,8 @@ pub fn replay_research_with_archives(
     let mut transitions = Vec::new();
     let mut detector_states = std::collections::HashMap::new();
     let verify_raw = !segments.is_empty();
-    let mut raw = std::collections::HashMap::new();
-    let mut raw_gaps = 0u64;
-    let mut raw_verified = 0u64;
+    let mut raw = infrastructure::journal::raw_verification::Capture::default();
     let mut transport = infrastructure::journal::transport::Proof::default();
-    let mut continuity = Continuity::default();
-    let source = ArchiveReplay(None);
-    for segment in segments {
-        for entry in source.read(&segment) {
-            match entry {
-                SourceEntry::Boundary(boundary) => {
-                    if continuity.observe(boundary).is_some() {
-                        raw_gaps = raw_gaps.checked_add(1).ok_or(Error::Integrity)?;
-                    }
-                }
-                SourceEntry::Gap { venue: None, .. } => return Err(Error::Integrity),
-                SourceEntry::Gap { .. } => {
-                    raw_gaps = raw_gaps.checked_add(1).ok_or(Error::Integrity)?
-                }
-                SourceEntry::Event(event) => {
-                    let reference = (
-                        event.venue,
-                        event.session_id,
-                        event.frame_sequence,
-                        event.event_index,
-                    );
-                    if raw.len() as u64 >= format::MAX_RECORDS
-                        || raw
-                            .insert(reference, format::digest(event.as_ref())?)
-                            .is_some()
-                    {
-                        return Err(Error::Integrity);
-                    }
-                }
-            }
-        }
-    }
     let (records, final_sha256, profile_sha256) =
         infrastructure::archive::journal_catalog::replay(&path, |entry| {
             let record = match entry {
@@ -413,26 +379,14 @@ pub fn replay_research_with_archives(
                 format::Entry::Record(record) => record,
             };
             let listener = listener.as_ref().ok_or(Error::Integrity)?;
+            if verify_raw {
+                raw.observe(&record.input)?;
+            }
             if transport.observe(&record.input, origin)? {
                 if format::digest(&())? != record.result_sha256 {
                     return Err(Error::Integrity);
                 }
                 return Ok(());
-            }
-            if verify_raw && let Some(event) = record.input.event() {
-                let reference = (
-                    event.venue,
-                    event.session_id,
-                    event.frame_sequence,
-                    event.event_index,
-                );
-                if raw.remove(&reference) != Some(format::digest(event)?) {
-                    return Err(Error::Archive(format!(
-                        "Нет совпадающего сырого кадра для записи {}",
-                        record.sequence
-                    )));
-                }
-                raw_verified = raw_verified.checked_add(1).ok_or(Error::Integrity)?;
             }
             let result = listener.listen(record.input.restore(origin)?)?;
             let digest = if legacy && !result.research_observations.is_empty() {
@@ -499,11 +453,9 @@ pub fn replay_research_with_archives(
             observations.extend(result.research_observations);
             Ok(())
         })?;
-    if verify_raw && !raw.is_empty() {
-        return Err(Error::Archive(
-            "В сыром архиве есть события, отсутствующие в журнале".into(),
-        ));
-    }
+    let raw = verify_raw
+        .then(|| raw.verify(segments, origin))
+        .transpose()?;
     Ok(JournalReplayReport {
         version: format::VERSION,
         records,
@@ -511,8 +463,10 @@ pub fn replay_research_with_archives(
         final_sha256,
         transport_commands_sent: transport.has_commands().then_some(transport.sent),
         transport_commands_acknowledged: transport.has_commands().then_some(transport.acknowledged),
-        raw_events_verified: verify_raw.then_some(raw_verified),
-        raw_gaps_observed: verify_raw.then_some(raw_gaps),
+        raw_events_verified: raw.as_ref().map(|report| report.events),
+        raw_gaps_observed: raw.as_ref().map(|report| report.gaps),
+        dynamic_raw_frames_verified: raw.as_ref().and_then(|report| report.dynamic_frames),
+        dynamic_raw_acks_verified: raw.as_ref().and_then(|report| report.dynamic_acks),
         observations,
         transitions,
     })

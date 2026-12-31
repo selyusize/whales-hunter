@@ -345,8 +345,12 @@ pub(crate) async fn run(
                                 enqueue(&queues,key,FeedInput::Tick {key:key.clone(),session_id:id,at},None)?;
                             }
                         }
-                        TransportNotice::Closed {session:id,reason}=>{
+                        TransportNotice::Closed {session:id,last_frame,frames_sha256,reason}=>{
                             if session!=Some(id) && session.is_some() { return Err(Error::Integrity); }
+                            journal.lock().map_err(|_|Error::Integrity)?.append(
+                                crate::observation::entity::journal_input::journal_input::CapturedInput::TransportClosed {
+                                    session_id:id,last_frame,frames_sha256,reason:reason.into()
+                                }, &())?;
                             for key in &known {
                                 let input=if reason=="shutdown" {
                                     FeedInput::End {key:key.clone(),session_id:id}

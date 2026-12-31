@@ -14,6 +14,12 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapturedInput {
+    TransportClosed {
+        session_id: Uuid,
+        last_frame: u64,
+        frames_sha256: String,
+        reason: String,
+    },
     TransportCommand {
         key: InstrumentKey,
         session_id: Uuid,
@@ -248,6 +254,7 @@ impl CapturedInput {
 
     pub fn session(&self) -> (MarketVenue, Uuid) {
         match self {
+            Self::TransportClosed { session_id, .. } => (MarketVenue::Bybit, *session_id),
             Self::Event { event } | Self::TimedEvent { event, .. } => {
                 (event.venue, event.session_id)
             }
@@ -296,7 +303,9 @@ impl CapturedInput {
                 .ok_or(Error::Integrity)
         };
         Ok(match self {
-            Self::TransportCommand { .. } => return Err(Error::Integrity),
+            Self::TransportCommand { .. } | Self::TransportClosed { .. } => {
+                return Err(Error::Integrity);
+            }
             Self::SubscriptionBoundary {
                 key,
                 session_id,
