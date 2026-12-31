@@ -58,6 +58,7 @@ fn minio_outage_restart_and_remote_only_replay() -> Result {
     let root = tempfile::tempdir()?;
     let live = root.path().join("live");
     fs::create_dir(&live)?;
+    fs::create_dir(root.path().join("archives"))?;
     let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let user = Uuid::new_v4().simple().to_string()[..16].to_owned();
     let password = Uuid::new_v4().simple().to_string();

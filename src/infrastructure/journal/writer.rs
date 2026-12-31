@@ -2,7 +2,7 @@ use super::{
     evidence::ObservationReceipt,
     format::{self, Entry, Footer, Header, Record},
 };
-use crate::infrastructure::archive::journal_catalog;
+use crate::infrastructure::archive::{directory::Directory, journal_catalog};
 use crate::{
     Error, IngestResult,
     observation::entity::{
@@ -22,7 +22,7 @@ use std::{
 
 pub struct JournalWriter {
     file: BufWriter<File>,
-    directory: File,
+    directory: Directory,
     path: PathBuf,
     managed: bool,
     part: usize,
@@ -107,7 +107,7 @@ impl JournalWriter {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let directory = File::open(parent)?;
+        let directory = Directory::open(parent)?;
         let mut writer = Self {
             file: create_part(path)?,
             path: path.into(),
@@ -126,7 +126,7 @@ impl JournalWriter {
         };
         writer.write(&Entry::Header(header))?;
         writer.file.get_ref().sync_all()?;
-        writer.directory.sync_all()?;
+        writer.directory.sync()?;
         Ok(writer)
     }
 
@@ -245,7 +245,7 @@ impl JournalWriter {
             chain_sha256: self.chain.clone(),
         }))?;
         self.file.get_ref().sync_all()?;
-        self.directory.sync_all()?;
+        self.directory.sync()?;
         if self.managed {
             journal_catalog::close(&self.path)?;
         }
@@ -255,6 +255,7 @@ impl JournalWriter {
     }
 
     fn write(&mut self, entry: &Entry) -> Result<(), Error> {
+        self.directory.check()?;
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
         let len = line.len() as u64;
@@ -272,8 +273,9 @@ impl JournalWriter {
                 return Err(Error::Capacity);
             }
             self.file.get_ref().sync_all()?;
+            self.directory.check()?;
             self.file = create_part(&self.path.with_added_extension(format!("{:06}", self.part)))?;
-            self.directory.sync_all()?;
+            self.directory.sync()?;
             self.part_bytes = 0;
         }
         self.file.write_all(&line)?;

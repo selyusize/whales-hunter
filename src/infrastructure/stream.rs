@@ -81,8 +81,9 @@ pub(crate) async fn run_with_sink(
         config.archives.clone(),
         config.budget,
         config.archive_gate.clone(),
-    );
+    )?;
     while !*config.shutdown.borrow() {
+        writer.check_storage()?;
         let session_id = Uuid::new_v4();
         if let Some(sink) = &sink {
             feed::begin(sink, venue, session_id)?;
@@ -128,6 +129,7 @@ pub(crate) async fn run_with_sink(
                     }
                     Input::Frame(frame, at) => (frame, at),
                     Input::Tick(at) => {
+                        writer.check_storage()?;
                         if !current.queue_overflow
                             && !current.worker_failed
                             && let Some(sink) = &worker_sink

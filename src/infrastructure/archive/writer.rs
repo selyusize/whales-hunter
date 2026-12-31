@@ -1,3 +1,4 @@
+use super::directory::Directory;
 use super::manifest::{MAX_BYTES, MAX_FRAMES, Manifest, SEGMENT_RESERVATION};
 use crate::{Error, Venue};
 use serde::{Deserialize, Serialize};
@@ -5,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -38,6 +39,8 @@ struct Segment {
 pub(crate) struct Writer {
     pub dir: PathBuf,
     archives: Option<PathBuf>,
+    directory: Directory,
+    archives_directory: Option<Directory>,
     pub budget: u64,
     pub run_archive_bytes: u64,
     segment: Option<Segment>,
@@ -50,15 +53,30 @@ impl Writer {
         archives: Option<PathBuf>,
         budget: u64,
         archive_gate: Arc<Mutex<()>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, Error> {
+        let directory = Directory::open(&dir)?;
+        let archives_directory = match &archives {
+            Some(path) if path.try_exists()? => Some(Directory::open(path)?),
+            _ => None,
+        };
+        Ok(Self {
             dir,
             archives,
+            directory,
+            archives_directory,
             budget,
             segment: None,
             run_archive_bytes: 0,
             archive_gate,
+        })
+    }
+
+    pub fn check_storage(&self) -> Result<(), Error> {
+        self.directory.check()?;
+        if let Some(archives) = &self.archives_directory {
+            archives.check()?;
         }
+        Ok(())
     }
 
     pub fn append(&mut self, frame: &RawFrame) -> Result<Offset, Error> {
@@ -78,6 +96,7 @@ impl Writer {
         frame: &RawFrame,
         digest: Option<&mut Sha256>,
     ) -> Result<Offset, Error> {
+        self.check_storage()?;
         let mut line = serde_json::to_vec(frame)?;
         line.push(b'\n');
         if line.len() as u64 > MAX_BYTES {
@@ -92,53 +111,14 @@ impl Writer {
         }
         if self.segment.is_none() {
             let _guard = self.archive_gate.lock().map_err(|_| Error::Integrity)?;
-            let disk = nix::sys::statvfs::statvfs(&self.dir)?;
-            let mut used = 0u64;
-            let mut reserved = 0u64;
-            for entry in walkdir::WalkDir::new(&self.dir) {
-                let entry = entry?;
-                if entry.file_type().is_file() {
-                    let bytes = entry.metadata()?.len();
-                    used = used.saturating_add(bytes);
-                    if entry.path().extension().is_some_and(|ext| ext == "part")
-                        && !entry.path().with_extension("gap").exists()
-                    {
-                        reserved =
-                            reserved.saturating_add(SEGMENT_RESERVATION.saturating_sub(bytes));
-                    }
-                }
-            }
-            if let Some(archives) = &self.archives
-                && archives.try_exists()?
-            {
-                for entry in walkdir::WalkDir::new(archives).follow_root_links(false) {
-                    let entry = entry?;
-                    if entry.file_type().is_file() {
-                        used = used.saturating_add(entry.metadata()?.len());
-                    }
-                }
-            }
-            let required = reserved.saturating_add(SEGMENT_RESERVATION);
-            if used >= self.budget - self.budget / 5 {
-                tracing::warn!(
-                    used,
-                    budget = self.budget,
-                    "Занято не менее 80% бюджета истории"
-                );
-            }
-            if u128::from(disk.blocks_available()) * u128::from(disk.fragment_size())
-                < u128::from(required)
-                || self.budget.saturating_sub(used) < required
-            {
-                tracing::error!(
-                    state = "gap",
-                    used,
-                    required,
-                    budget = self.budget,
-                    "Запись остановлена из-за нехватки места"
-                );
-                return Err(Error::Capacity);
-            }
+            self.check_storage()?;
+            require_capacity(
+                &self.dir,
+                self.archives.as_deref(),
+                self.budget,
+                SEGMENT_RESERVATION,
+            )?;
+            self.check_storage()?;
             let path = self.dir.join(format!(
                 "{}-{}-{:016}",
                 frame.venue, frame.session_id, frame.sequence
@@ -171,8 +151,10 @@ impl Writer {
     }
 
     pub fn close(&mut self, reason: &str) -> Result<(), Error> {
+        self.check_storage()?;
         if let Some(segment) = self.segment.take() {
             let _guard = self.archive_gate.lock().map_err(|_| Error::Integrity)?;
+            self.check_storage()?;
             let mut out = segment.encoder.finish()?;
             out.flush()?;
             out.get_ref().sync_all()?;
@@ -202,13 +184,13 @@ impl Writer {
             file.sync_all()?;
             std::fs::hard_link(&part, &target)?;
             std::fs::remove_file(&part)?;
-            File::open(&self.dir)?.sync_all()?;
+            self.directory.sync()?;
             std::fs::hard_link(
                 segment.path.with_extension("tmp"),
                 segment.path.with_extension("json"),
             )?;
             std::fs::remove_file(segment.path.with_extension("tmp"))?;
-            File::open(&self.dir)?.sync_all()?;
+            self.directory.sync()?;
             self.run_archive_bytes = self
                 .run_archive_bytes
                 .saturating_add(manifest.stored_bytes)
@@ -216,6 +198,56 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+pub(crate) fn require_capacity(
+    dir: &Path,
+    archives: Option<&Path>,
+    budget: u64,
+    additional: u64,
+) -> Result<(), Error> {
+    let disk = nix::sys::statvfs::statvfs(dir)?;
+    let mut used = 0u64;
+    let mut reserved = 0u64;
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            let bytes = entry.metadata()?.len();
+            used = used.saturating_add(bytes);
+            if entry.path().extension().is_some_and(|ext| ext == "part")
+                && !entry.path().with_extension("gap").exists()
+            {
+                reserved = reserved.saturating_add(SEGMENT_RESERVATION.saturating_sub(bytes));
+            }
+        }
+    }
+    if let Some(archives) = archives
+        && archives.try_exists()?
+    {
+        for entry in walkdir::WalkDir::new(archives).follow_root_links(false) {
+            let entry = entry?;
+            if entry.file_type().is_file() {
+                used = used.saturating_add(entry.metadata()?.len());
+            }
+        }
+    }
+    let required = reserved.saturating_add(additional);
+    if used >= budget - budget / 5 {
+        tracing::warn!(used, budget, "Занято не менее 80% бюджета истории");
+    }
+    if u128::from(disk.blocks_available()) * u128::from(disk.fragment_size()) < u128::from(required)
+        || budget.saturating_sub(used) < required
+    {
+        tracing::error!(
+            state = "gap",
+            used,
+            required,
+            budget,
+            "Запись остановлена из-за нехватки места"
+        );
+        return Err(Error::Capacity);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -239,8 +271,8 @@ mod tests {
             None,
             MAX_BYTES + 1024 * 1024,
             gate.clone(),
-        );
-        let mut second = Writer::new(dir.path().into(), None, MAX_BYTES + 1024 * 1024, gate);
+        )?;
+        let mut second = Writer::new(dir.path().into(), None, MAX_BYTES + 1024 * 1024, gate)?;
         first.append(&frame)?;
         let other = RawFrame {
             venue: Venue::Binance,

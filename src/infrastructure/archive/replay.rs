@@ -284,7 +284,7 @@ mod tests {
             None,
             256 * 1024 * 1024,
             Arc::new(Mutex::new(())),
-        );
+        )?;
         writer.append(&crate::RawFrame {
             venue: Venue::Bybit,
             session_id: uuid::Uuid::nil(),

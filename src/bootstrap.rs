@@ -1,7 +1,11 @@
 use crate::{Error, HistorySync, Local, RecorderConfig, SyncReport, Venue, config, infrastructure};
 use infrastructure::archive::{
+    directory::Directory,
+    manifest::SEGMENT_RESERVATION,
     replay::{ArchiveReplay, History},
+    run::Run,
     s3,
+    writer::require_capacity,
 };
 use infrastructure::journal::writer::JournalWriter;
 use std::{
@@ -14,6 +18,49 @@ use tokio::{sync::watch, task::JoinSet};
 use tracing::Instrument;
 
 pub async fn run() -> Result<(), Error> {
+    run_recording(false, Some(1)).await
+}
+
+pub async fn run_rotating(limit: Option<u64>) -> Result<(), Error> {
+    if limit == Some(0) {
+        return Err(Error::Config(
+            "record-rotating требует положительное число запусков".into(),
+        ));
+    }
+    run_recording(true, limit).await
+}
+
+struct RecordingRoot {
+    dir: PathBuf,
+    directory: Directory,
+    archives: Option<Directory>,
+}
+
+impl RecordingRoot {
+    fn check(&self) -> Result<(), Error> {
+        self.directory.check()?;
+        if let Some(archives) = &self.archives {
+            archives.check()?;
+        }
+        Ok(())
+    }
+}
+
+struct StopSignals {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    async fn received(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {},
+            _ = self.interrupt.recv() => {},
+        }
+    }
+}
+
+async fn run_recording(rotating: bool, limit: Option<u64>) -> Result<(), Error> {
     let settings = config::load()?;
     let dir = PathBuf::from(
         std::env::var("WHALES_LIVE").map_err(|_| Error::Config("WHALES_LIVE".into()))?,
@@ -29,16 +76,121 @@ pub async fn run() -> Result<(), Error> {
         .unwrap_or_else(|_| "259200".into())
         .parse::<u64>()
         .map_err(|_| Error::Config("WHALES_RUN_SECONDS".into()))?;
+    if rotating && !(1..=259200).contains(&seconds) {
+        return Err(Error::Config(
+            "record-rotating: WHALES_RUN_SECONDS от 1 до 259200".into(),
+        ));
+    }
+    if rotating
+        && (settings.storage.mode != config::Mode::Local
+            || std::env::var_os("WHALES_RESEARCH_JOURNAL").is_some())
+    {
+        return Err(Error::Config(
+            "record-rotating требует local и автоматически назначает журнал".into(),
+        ));
+    }
+    let archive_path =
+        config::option("BYBIT_HISTORY_ROOT").map(|root| PathBuf::from(root).join("archives"));
+    let archives = match archive_path {
+        Some(path) => Some(Directory::open(&path)?),
+        None if dir.ends_with("live") && dir.with_file_name("archives").try_exists()? => {
+            Some(Directory::open(&dir.with_file_name("archives"))?)
+        }
+        None => None,
+    };
+    let root = RecordingRoot {
+        directory: Directory::open(&dir)?,
+        dir,
+        archives,
+    };
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.dir.join(".recorder.lock"))?;
+    lock.try_lock().map_err(|e| Error::Config(e.to_string()))?;
+    root.check()?;
+    infrastructure::archive::gap::recover(&root.dir)?;
+    infrastructure::archive::journal_catalog::recover(&root.dir)?;
+    let mut signals = StopSignals {
+        term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+        interrupt: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
+    };
+    let mut completed = 0u64;
+    let mut previous_end = None;
+    loop {
+        if completed > 0 {
+            tokio::select! {
+                biased;
+                _ = signals.received() => return Ok(()),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        root.check()?;
+        if rotating {
+            let journal_limit = (budget / 10).min(infrastructure::journal::format::MAX_BYTES);
+            require_capacity(
+                &root.dir,
+                root.archives.as_ref().map(Directory::path),
+                budget,
+                4 * SEGMENT_RESERVATION + journal_limit + 4096,
+            )?;
+            root.check()?;
+        }
+        let run = rotating
+            .then(|| Run::start(&root.dir, &root.directory, previous_end))
+            .transpose()?;
+        let journal_path = run
+            .as_ref()
+            .map(|run| run.journal_path(&root.dir))
+            .or_else(|| std::env::var_os("WHALES_RESEARCH_JOURNAL").map(PathBuf::from));
+        let duration_ended = run_once(
+            settings.clone(),
+            &root,
+            budget,
+            seconds,
+            journal_path,
+            &mut signals,
+        )
+        .await?;
+        if let Some(run) = &run {
+            previous_end = Some(run.finish(
+                &root.dir,
+                &root.directory,
+                if duration_ended { "duration" } else { "signal" },
+            )?);
+        }
+        completed = completed.checked_add(1).ok_or(Error::Integrity)?;
+        if !duration_ended || limit.is_some_and(|limit| completed >= limit) {
+            return Ok(());
+        }
+    }
+}
+
+async fn run_once(
+    settings: config::Settings,
+    root: &RecordingRoot,
+    budget: u64,
+    seconds: u64,
+    journal_path: Option<PathBuf>,
+    signals: &mut StopSignals,
+) -> Result<bool, Error> {
+    root.check()?;
+    let dir = &root.dir;
     let history = if settings.storage.mode == config::Mode::Hybrid {
         Some(Arc::new(storage(settings.storage)?))
     } else {
         None
     };
-    let lock = File::create(dir.join(".recorder.lock"))?;
-    lock.try_lock().map_err(|e| Error::Config(e.to_string()))?;
-    infrastructure::archive::gap::recover(&dir)?;
-    infrastructure::archive::journal_catalog::recover(&dir)?;
-    let health = config::health_path();
+    let configured_health = config::health_path();
+    let health_parent = configured_health
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .canonicalize()?;
+    let health_guard = Directory::open(&health_parent)?;
+    let health = health_parent.join(configured_health.file_name().ok_or(Error::Integrity)?);
+    health_guard.check()?;
     tokio::fs::write(&health, "connecting").await?;
     let archive_gate = Arc::new(Mutex::new(()));
     let (stop, shutdown) = watch::channel(false);
@@ -54,10 +206,9 @@ pub async fn run() -> Result<(), Error> {
         };
     let profiles = profile_map(configurations.clone())?;
     let journal_limit = (budget / 10).min(infrastructure::journal::format::MAX_BYTES);
-    let journal_path = std::env::var_os("WHALES_RESEARCH_JOURNAL").map(PathBuf::from);
     let managed_journal = journal_path
         .as_ref()
-        .map(|path| infrastructure::archive::journal_catalog::managed_path(&dir, path))
+        .map(|path| infrastructure::archive::journal_catalog::managed_path(dir, path))
         .transpose()?
         .flatten();
     let journal = match journal_path {
@@ -95,7 +246,6 @@ pub async fn run() -> Result<(), Error> {
     ));
     let listener =
         Arc::new(crate::listener::observation::receive_frame::handler::Listener::new(ingest));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     for (venue, endpoint) in [
         (Venue::Bybit, settings.bybit),
         (Venue::Binance, settings.binance),
@@ -159,13 +309,18 @@ pub async fn run() -> Result<(), Error> {
     let end = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(end);
     let mut outcome = Ok(());
+    let mut duration_ended = false;
     loop {
         tokio::select! {
-            _=term.recv()=>break,
-            _=tokio::signal::ctrl_c()=>break,
-            _=&mut end=>break,
+            biased;
+            _=signals.received()=>break,
+            _=&mut end=>{duration_ended=true;break;},
             Some(result)=tasks.join_next()=>{outcome=result.map_err(Error::from).and_then(|value|value);break;}
             _=timer.tick()=>{
+                if let Err(error)=root.check().and_then(|_| health_guard.check()){
+                    outcome=Err(error);
+                    break;
+                }
                 let ready=states.iter().all(|(_,_,ack,_)|ack.load(Ordering::Acquire));
                 if let Err(error)=tokio::fs::write(&health,if ready {"ready"}else{"connecting"}).await {
                     outcome=Err(error.into());
@@ -179,7 +334,9 @@ pub async fn run() -> Result<(), Error> {
         }
     }
     stop.send_replace(true);
-    if let Err(error) = tokio::fs::write(&health, "stopped").await {
+    if let Err(error) = health_guard.check() {
+        outcome = outcome.and(Err(error));
+    } else if let Err(error) = tokio::fs::write(&health, "stopped").await {
         outcome = outcome.and(Err(error.into()));
     }
     while let Some(result) = tasks.join_next().await {
@@ -200,11 +357,14 @@ pub async fn run() -> Result<(), Error> {
             drop(journal);
         }
         if managed_journal.is_some() && outcome.is_err() {
-            let recovered = infrastructure::archive::journal_catalog::recover(&dir);
+            let recovered = root
+                .check()
+                .and_then(|_| infrastructure::archive::journal_catalog::recover(dir));
             outcome = outcome.and(recovered);
         }
     }
     if let Some(history) = history
+        && root.check().is_ok()
         && !matches!(
             tokio::time::timeout(Duration::from_secs(10), upload(&history)).await,
             Ok(Ok(_))
@@ -212,7 +372,9 @@ pub async fn run() -> Result<(), Error> {
     {
         tracing::warn!("Закрытые сегменты останутся в очереди до следующего запуска");
     }
-    if let Err(error) = write_status(
+    if let Err(error) = health_guard.check() {
+        outcome = outcome.and(Err(error));
+    } else if let Err(error) = write_status(
         &status_path,
         if outcome.is_ok() { "stopped" } else { "failed" },
         &states,
@@ -222,7 +384,9 @@ pub async fn run() -> Result<(), Error> {
     {
         outcome = outcome.and(Err(error));
     }
-    outcome
+    outcome?;
+    root.check()?;
+    Ok(duration_ended)
 }
 
 type VenueState = (

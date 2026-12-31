@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub(super) const MAX_BYTES: u64 = 128 * 1024 * 1024;
-pub(super) const SEGMENT_RESERVATION: u64 = MAX_BYTES + 512 * 1024;
+pub(crate) const SEGMENT_RESERVATION: u64 = MAX_BYTES + 512 * 1024;
 pub(super) const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 pub(super) const MAX_FRAMES: u64 = 1_000_000;
 

@@ -50,7 +50,7 @@ pub(crate) async fn run(
         config.archives.clone(),
         config.budget,
         config.archive_gate.clone(),
-    );
+    )?;
     let recorded = config.recorded.clone();
     let notify = notices.clone();
     let final_status = feedback.clone();
@@ -59,6 +59,7 @@ pub(crate) async fn run(
         let mut raw_digest = Sha256::new();
         let mut failure = None;
         while let Some(input) = rx.blocking_recv() {
+            writer.check_storage()?;
             let frame = match input {
                 Input::Frame(frame, at) => {
                     writer.append_hashed(&frame, &mut raw_digest)?;

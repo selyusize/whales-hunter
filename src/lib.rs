@@ -9,7 +9,7 @@ mod observation;
 
 pub use bootstrap::{
     audit_history, export_replay, list_history, replay, replay_csv, replay_csv_with_coverage,
-    replay_history, run, sync_history,
+    replay_history, run, run_rotating, sync_history,
 };
 pub use config::{RecorderConfig, Venue, health_path};
 pub use event_register::record as record_with_listener;

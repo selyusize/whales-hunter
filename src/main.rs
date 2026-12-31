@@ -215,7 +215,23 @@ async fn main() -> Result<(), whales::Error> {
         }
         return Err(whales::Error::Config("Потоки не готовы".into()));
     }
-    if operation.is_some() {
+    let rotation_limit = if operation.as_deref() == Some("record-rotating") {
+        let mut args = std::env::args().skip(2);
+        let limit = args
+            .next()
+            .map(|arg| {
+                arg.parse::<u64>()
+                    .map_err(|_| whales::Error::Config("record-rotating [RUNS]".into()))
+            })
+            .transpose()?;
+        if args.next().is_some() {
+            return Err(whales::Error::Config("record-rotating [RUNS]".into()));
+        }
+        Some(limit)
+    } else {
+        None
+    };
+    if operation.is_some() && rotation_limit.is_none() {
         return Err(whales::Error::Config("Неизвестная команда".into()));
     }
     tracing_subscriber::fmt()
@@ -227,5 +243,14 @@ async fn main() -> Result<(), whales::Error> {
         service = "whales",
         operation = "observation/record"
     );
-    tracing::Instrument::instrument(whales::run(), span).await
+    tracing::Instrument::instrument(
+        async {
+            match rotation_limit {
+                Some(limit) => whales::run_rotating(limit).await,
+                None => whales::run().await,
+            }
+        },
+        span,
+    )
+    .await
 }

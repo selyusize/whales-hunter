@@ -63,7 +63,7 @@ impl RecorderConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     #[serde(default)]
@@ -121,7 +121,7 @@ pub(crate) enum Mode {
     Hybrid,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Storage {
     pub mode: Mode,
@@ -129,7 +129,7 @@ pub(crate) struct Storage {
     pub s3: S3Settings,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct S3Settings {
     pub bucket: String,

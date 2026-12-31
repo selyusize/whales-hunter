@@ -1,9 +1,11 @@
+pub(crate) mod directory;
 pub(crate) mod gap;
 pub(crate) mod journal_catalog;
 pub(crate) mod local;
 pub(crate) mod manifest;
 pub(crate) mod reader;
 pub(crate) mod replay;
+pub(crate) mod run;
 pub(crate) mod s3;
 pub(crate) mod sync;
 pub(crate) mod writer;
