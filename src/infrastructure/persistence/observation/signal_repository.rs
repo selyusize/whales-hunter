@@ -115,6 +115,9 @@ pub(crate) fn canonical_body(snapshot_json: &Value) -> Result<Value, RepositoryE
     if let Some(explanation) = snapshot_json.get("explanation") {
         observation["explanation"] = explanation.clone();
     }
+    if let Some(receipt) = snapshot_json.get("observation_receipt") {
+        observation["observation_receipt"] = receipt.clone();
+    }
     if let Some(generation) = snapshot_json.get("source_generation") {
         observation["source_generation"] = generation.clone();
     }

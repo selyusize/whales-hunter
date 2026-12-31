@@ -221,6 +221,8 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
     socket.send(Message::text(json!({"topic":"publicTrade.BTCUSDT","ts":warmup_ms,"data":[trade("warmup3",warmup_ms),trade("warmup4",warmup_ms)]}).to_string())).await?;
     tokio::time::sleep(Duration::from_millis(3100)).await;
     let second_ms = wall();
+    socket.send(Message::text(json!({"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":second_ms,"cts":second_ms,"data":{"s":"BTCUSDT","u":1,"seq":1,"b":[["99","1"]],"a":[["100","2"]]}}).to_string())).await?;
+    socket.send(Message::text(json!({"topic":"tickers.BTCUSDT","type":"snapshot","ts":second_ms,"cs":1,"data":{"symbol":"BTCUSDT","markPrice":"100"}}).to_string())).await?;
     socket.send(Message::text(json!({"topic":"publicTrade.BTCUSDT","ts":second_ms,"data":[trade("second",second_ms)]}).to_string())).await?;
     let second = timeout(Duration::from_secs(4), async {
         while let Some(notice) = rx.recv().await {
@@ -321,7 +323,7 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
         );
     }
     let verified = replay_research_with_archives(journal_path.clone(), segments.clone())?;
-    assert_eq!(verified.raw_events_verified, Some(8));
+    assert_eq!(verified.raw_events_verified, Some(10));
     assert_eq!(verified.raw_gaps_observed, Some(0));
     assert_eq!(
         serde_json::to_value(&verified.observations)?,
@@ -332,7 +334,7 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
         Some(frames.len() as u64)
     );
     assert_eq!(verified.dynamic_raw_acks_verified, Some(3));
-    assert_eq!(frames.len(), 14);
+    assert_eq!(frames.len(), 16);
     let index = serde_json::to_value(&verified)?["verified_evidence"].clone();
     assert_eq!(
         index["session_id"],
@@ -361,7 +363,7 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
     );
     assert_eq!(second_evidence["generation_first_frame"], 11);
     assert_eq!(second_evidence["raw_first_frame"], 1);
-    assert_eq!(second_evidence["raw_last_frame"], 13);
+    assert_eq!(second_evidence["raw_last_frame"], 15);
     assert_ne!(evidence["generation_id"], second_evidence["generation_id"]);
     assert_eq!(
         index["journal_sha256"],
@@ -375,7 +377,7 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
         )?))
     );
     assert_eq!(segment["first_frame"], 1);
-    assert_eq!(segment["last_frame"], 14);
+    assert_eq!(segment["last_frame"], 16);
 
     let decision = evidence["decision_sequence"].as_u64().unwrap();
     let row = &journal_rows[decision as usize];
@@ -664,7 +666,8 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
     use tokio_postgres::{Config, NoTls, config::Host};
     use whales::subscriptions::{
         Command, GetFetcher, GetQuery, PostgresApplicationRepository,
-        PostgresSubscriptionRepository, SetHandler, run_bybit_application_with_repository,
+        PostgresSubscriptionRepository, Repository as SubscriptionRepository, SetHandler,
+        run_bybit_application_with_repository,
     };
 
     let owner = Config::from_str(&std::env::var("WHALES_TEST_PG_DSN")?)?;
@@ -721,7 +724,7 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
         revision,
     };
     let create = |id: &str, enabled: bool| {
-        let request: PutRequest = serde_json::from_value(json!({"expected_revision":0,"spec":{"enabled":enabled,"venue":"bybit","market":"linear","symbols":["BTCUSDT"],"profile":"flow","events":["observation.flow_burst.v1"],"required_quality":"complete","max_age_ms":2000}})).unwrap();
+        let request: PutRequest = serde_json::from_value(json!({"expected_revision":0,"spec":{"enabled":enabled,"venue":"bybit","market":"linear","symbols":["BTCUSDT"],"profile":"flow","events":["observation.flow_burst.v1","observation.large_trade.v1"],"required_quality":"complete","max_age_ms":10000}})).unwrap();
         Command {
             principal: Principal::new(id.into(), false).unwrap(),
             id: id.into(),
@@ -744,15 +747,20 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
         dir.path().into(),
         shutdown,
     );
-    let path = dir.path().join("db.ndjson");
-    let journal = JournalWriter::create(&path, vec![], 1_000_000, Instant::now())?;
+    let path = dir.path().join("db.control.ndjson");
+    let journal =
+        JournalWriter::create_rotating(&path, vec![], 1_000_000, 1_000_000, Instant::now())?;
+    let key = InstrumentKey {
+        venue: MarketVenue::Bybit,
+        market: MarketKind::LinearPerpetual,
+        symbol: "BTCUSDT".into(),
+    };
+    let mut profile = runtime_catalog().get(&key, "flow").unwrap().clone();
+    profile.flow.single = Some(Decimal::ONE);
+    let catalog = ProfileCatalog::new(vec![("flow".into(), profile)])?;
     let (notices, mut rx) = mpsc::channel(16);
     let task = tokio::spawn(run_bybit_application_with_repository(
-        config,
-        runtime_catalog(),
-        repository,
-        journal,
-        notices,
+        config, catalog, repository, journal, notices,
     ));
     let mut socket = accept_async(timeout(Duration::from_secs(3), tcp.accept()).await??.0).await?;
     let wire: Value = serde_json::from_str(
@@ -994,7 +1002,7 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
         recorded["activation_id"],
         json!(source_generation.activation)
     );
-    assert!(recorded["journal_key"].is_null());
+    assert_eq!(recorded["journal_key"], "live/db.control.ndjson");
     let prefix = std::fs::read_to_string(&path)?;
     let decision = prefix
         .lines()
@@ -1015,6 +1023,113 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
         .get(0);
     assert_eq!(rows[0]["generation"], json!(source_generation.generation));
     assert_eq!(rows[0]["activation"], json!(source_generation.activation));
+    use whales::delivery::{
+        Audience, PostgresRepository, Repository as DeliveryRepository, convert_research,
+    };
+    let declaration = api
+        .current("one")
+        .await?
+        .expect("current applied declaration");
+    let signals = convert_research(
+        &observation,
+        &receipt,
+        source_generation,
+        &routes,
+        &declaration,
+        Audience::Shadow,
+    )?;
+    assert_eq!(signals.len(), 2);
+    let outbox = PostgresRepository::new(app_pool.clone());
+    for signal in &signals {
+        assert_eq!(signal.source_generation(), Some(source_generation));
+        assert_eq!(signal.observation_receipt(), Some(receipt.as_ref()));
+        outbox.save_with_outbox(signal).await?;
+        outbox.save_with_outbox(signal).await?;
+        let prepared = outbox
+            .prepare(signal.id(), time::OffsetDateTime::now_utc())
+            .await?
+            .expect("prepared while current");
+        let wire = serde_json::to_value(&prepared.event)?;
+        assert_eq!(wire["data"]["subscription_id"], "one");
+        assert_eq!(wire["data"]["applied_revision"], 3);
+        assert!(wire.get("receipt").is_none());
+        assert_eq!(wire["data"]["evidence_ref"], receipt.evidence_ref());
+        match wire["type"].as_str().unwrap() {
+            "observation.flow_burst.v1" => {
+                assert_eq!(wire["data"]["buy_usdt"], "100");
+                assert_eq!(wire["data"]["sell_usdt"], "0");
+                assert_eq!(wire["data"]["trade_count"], 1);
+                assert_eq!(
+                    wire["received_at"],
+                    facts
+                        .window
+                        .last_included_received_at
+                        .unwrap()
+                        .format(&time::format_description::well_known::Rfc3339)?
+                );
+            }
+            "observation.large_trade.v1" => {
+                assert_eq!(wire["data"]["price"], "100");
+                assert_eq!(wire["data"]["qty"], "1");
+                assert_eq!(wire["data"]["trade_id"], "wm-fresh");
+                assert_eq!(
+                    wire["received_at"],
+                    facts
+                        .window
+                        .largest_trade_received_at
+                        .unwrap()
+                        .format(&time::format_description::well_known::Rfc3339)?
+                );
+            }
+            other => panic!("unexpected {other}"),
+        }
+        let stored: Value = db
+            .query_one(
+                "SELECT body FROM whales.observations WHERE id=$1",
+                &[&signal.observation_id()],
+            )
+            .await?
+            .get(0);
+        assert_eq!(stored["observation_receipt"], recorded);
+        outbox.mark_sent(signal.id()).await?;
+    }
+    let mut changed = receipt.as_ref().clone();
+    changed.observation_sha256 = "0".repeat(64);
+    assert!(
+        convert_research(
+            &observation,
+            &changed,
+            source_generation,
+            &routes,
+            &declaration,
+            Audience::Shadow
+        )
+        .is_err()
+    );
+    assert!(
+        convert_research(
+            &observation,
+            &receipt,
+            source_generation,
+            &[],
+            &declaration,
+            Audience::Shadow
+        )
+        .is_err()
+    );
+    let disabled = api.current("two").await?.unwrap();
+    assert!(
+        convert_research(
+            &observation,
+            &receipt,
+            source_generation,
+            &routes,
+            &disabled,
+            Audience::Shadow
+        )
+        .is_err()
+    );
+
     db.batch_execute("REVOKE SELECT ON whales.subscriptions FROM whales_apply")
         .await?;
     candidates(&mut rx, &[]).await;

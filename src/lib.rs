@@ -134,6 +134,7 @@ pub mod delivery {
     };
     pub use crate::observation::error::{DeliveryError, RepositoryError};
     pub use crate::observation::port::publisher::Publisher;
+    pub use crate::observation::service::research_delivery::convert_research;
 }
 
 pub mod subscriptions {

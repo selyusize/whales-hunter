@@ -13,19 +13,7 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
-pub struct ObservationReceipt {
-    pub session_id: Uuid,
-    pub journal_key: Option<String>,
-    pub observation_id: String,
-    pub observation_sha256: String,
-    pub key: InstrumentKey,
-    pub profile_name: Option<String>,
-    pub activation_id: Option<Uuid>,
-    pub decision_sequence: u64,
-    pub decision_sha256: String,
-    pub result_sha256: String,
-}
+pub use crate::observation::entity::research::receipt::ObservationReceipt;
 
 #[derive(Debug, serde::Serialize)]
 pub struct ObservationEvidence {

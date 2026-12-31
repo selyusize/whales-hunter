@@ -1,4 +1,5 @@
 use crate::observation::entity::market_event::market_event::{MarketKind, MarketVenue};
+use crate::observation::entity::research::receipt::ObservationReceipt;
 use crate::observation::error::DeliveryError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -474,6 +475,8 @@ pub(crate) struct SignalSnapshot {
     pub explanation: Option<Explanation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_generation: Option<SourceGeneration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_receipt: Option<ObservationReceipt>,
 }
 
 impl TryFrom<SignalSnapshot> for Signal {
@@ -496,8 +499,12 @@ impl TryFrom<SignalSnapshot> for Signal {
             Some(explanation) => signal.with_explanation(explanation)?,
             None => signal,
         };
-        match value.source_generation {
-            Some(generation) => signal.with_source_generation(generation),
+        let signal = match value.source_generation {
+            Some(generation) => signal.with_source_generation(generation)?,
+            None => signal,
+        };
+        match value.observation_receipt {
+            Some(receipt) => signal.with_observation_receipt(receipt),
             None => Ok(signal),
         }
     }
@@ -516,6 +523,7 @@ pub struct Signal {
     payload: Payload,
     explanation: Option<Explanation>,
     source_generation: Option<SourceGeneration>,
+    observation_receipt: Option<ObservationReceipt>,
 }
 
 fn token(value: &str) -> bool {
@@ -682,6 +690,7 @@ impl Signal {
             payload,
             explanation: None,
             source_generation: None,
+            observation_receipt: None,
         })
     }
 
@@ -774,6 +783,37 @@ impl Signal {
         Ok(self)
     }
 
+    pub(crate) fn with_observation_receipt(
+        mut self,
+        receipt: ObservationReceipt,
+    ) -> Result<Self, DeliveryError> {
+        let common = self.payload.common();
+        let generation = self
+            .source_generation
+            .ok_or(DeliveryError::Invalid("receipt generation"))?;
+        if self.observation_receipt.is_some()
+            || self.mode != Mode::Live
+            || self.decision_available_at.is_none()
+            || !receipt.valid()
+            || receipt.session_id != generation.session
+            || receipt.activation_id != Some(generation.activation)
+            || receipt.key.venue != common.venue
+            || Market::from(receipt.key.market) != common.market
+            || receipt.key.symbol != common.symbol
+            || receipt.profile_name.as_deref() != Some(common.profile)
+            || !matches!(self.payload, Payload::FlowBurst(_) | Payload::LargeTrade(_))
+            || self.evidence_refs() != vec![receipt.evidence_ref().as_str()]
+        {
+            return Err(DeliveryError::Invalid("observation receipt"));
+        }
+        self.observation_receipt = Some(receipt);
+        Ok(self)
+    }
+
+    pub fn observation_receipt(&self) -> Option<&ObservationReceipt> {
+        self.observation_receipt.as_ref()
+    }
+
     pub fn source_generation(&self) -> Option<SourceGeneration> {
         self.source_generation
     }
@@ -826,6 +866,7 @@ impl Signal {
             payload: self.payload.clone(),
             explanation: self.explanation.clone(),
             source_generation: self.source_generation,
+            observation_receipt: self.observation_receipt.clone(),
         }
     }
 
