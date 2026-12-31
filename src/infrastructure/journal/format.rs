@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 
 pub const VERSION: u32 = 2;
 pub const LEGACY_ENGINE: &str = "whales-research-v2";
-pub const ENGINE: &str = "whales-research-v2.1";
+pub const PREVIOUS_ENGINE: &str = "whales-research-v2.1";
+pub const ENGINE: &str = "whales-research-v2.2";
 pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_PART_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_PARTS: usize = 8192;

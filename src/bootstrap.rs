@@ -359,6 +359,7 @@ pub fn replay_research_with_archives(
     use infrastructure::journal::format;
     let mut listener = None;
     let mut legacy = false;
+    let mut without_facts = false;
     let origin = std::time::Instant::now();
     let mut observations = Vec::new();
     let mut transitions = Vec::new();
@@ -371,6 +372,7 @@ pub fn replay_research_with_archives(
         let record = match entry {
             format::Entry::Header(header) => {
                 legacy = header.engine == format::LEGACY_ENGINE;
+                without_facts = header.engine != format::ENGINE;
                 let profiles = profile_map(header.profiles)?;
                 listener = Some(crate::IngestListener::new(Arc::new(
                     crate::IngestHandler::new(profiles),
@@ -391,7 +393,12 @@ pub fn replay_research_with_archives(
             return Ok(());
         }
         let evidence_record = verify_raw.then(|| record.clone());
-        let result = listener.listen(record.input.restore(origin)?)?;
+        let mut result = listener.listen(record.input.restore(origin)?)?;
+        if without_facts {
+            for observation in &mut result.research_observations {
+                observation.facts = None;
+            }
+        }
         let digest = if legacy && !result.research_observations.is_empty() {
             // Проверяем прежнюю форму результата. Изменившиеся расчёты
             // по-прежнему дают ошибку, повтор не подменяет исходное решение.

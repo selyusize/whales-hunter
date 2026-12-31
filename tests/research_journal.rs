@@ -117,6 +117,8 @@ fn journal_replays_controls_profile_and_exact_observation() -> Result<(), Box<dy
     assert!(!live[0].id.is_empty());
     assert_eq!(live[0].signals[0].available_at_ms, 2800);
     journal.finish()?;
+    let facts = serde_json::to_value(&live[0])?["facts"].clone();
+    assert_eq!(facts["window"]["buy_notional"], "200");
     let replay = replay_research(path.clone())?;
     assert_eq!(replay.records, 8);
     assert!(replay.transitions.iter().any(|entry| entry.late_trade));
@@ -477,6 +479,7 @@ fn legacy_journal_verifies_original_impact_digest() -> Result<(), Box<dyn std::e
     let report = replay_research(path)?;
     let result = serde_json::to_value(report)?;
     assert_eq!(result["observations"][0]["impact"]["impact"]["ofi"], "5");
+    assert!(result["observations"][0].get("facts").is_none());
     assert_eq!(
         result["observations"][0]["impact"]["timing"]["source"],
         "bybit_cts"
@@ -880,10 +883,189 @@ fn same_socket_subscription_boundary_rewarms_and_rejects_old_frames()
     assert_eq!(observation.len(), 1);
     assert_eq!(observation[0].window_start_ms, 4000);
     assert_eq!(observation[0].activation_id, Some(Uuid::from_u128(2)));
+    let facts = observation[0].facts.as_ref().expect("new generation facts");
+    assert_eq!(facts.window.trade_count, 1);
+    assert_eq!(facts.window.buy_notional, Decimal::from(200));
+    assert_eq!(
+        facts.sources[0].last_successful_frame,
+        Some(OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(4100))
+    );
+
     journal.finish()?;
     assert_eq!(
         serde_json::to_value(replay_research(path)?.observations)?,
         serde_json::to_value(observation)?
+    );
+    Ok(())
+}
+
+#[test]
+fn decision_facts_freeze_admitted_executions_and_profile_at_window_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("facts.ndjson");
+    let low = profile();
+    let mut high = low.clone();
+    high.flow.single = Some(Decimal::from(300));
+    high.flow.net = Some(Decimal::from(600));
+    let key = low.flow.key.clone();
+    let origin = Instant::now();
+    let session = Uuid::from_u128(42);
+    let listener = IngestListener::new(Arc::new(IngestHandler::default()));
+    let mut journal = JournalWriter::create(&path, vec![], 1_000_000, origin)?;
+    let start = |name: &str, config: ResearchProfile, id: u128| FeedInput::ActivateProfile {
+        key: key.clone(),
+        session_id: session,
+        name: name.into(),
+        config,
+        activation_id: Uuid::from_u128(id),
+        at: origin + Duration::from_millis(1300),
+        received_ms: 1300,
+    };
+    let tick = |ms| FeedInput::Tick {
+        key: key.clone(),
+        session_id: session,
+        at: origin + Duration::from_millis(ms),
+    };
+    let trade = |at, executed, id, side, price, qty, block, frame, index| {
+        let mut input = event(session, origin, at, executed, id, side, price);
+        if let FeedInput::TimedEvent { event, .. } = &mut input {
+            event.frame_sequence = frame;
+            event.event_index = index;
+            if let MarketData::Trade(t) = &mut event.data {
+                t.qty = Decimal::from(qty);
+                t.block_trade = block;
+            }
+        }
+        input
+    };
+    for input in [
+        FeedInput::Begin {
+            key: key.clone(),
+            session_id: session,
+        },
+        FeedInput::SubscribedAt {
+            key: key.clone(),
+            session_id: session,
+            at: origin,
+        },
+        event(session, origin, 100, 100, 1, Side::Buy, 1),
+        event(session, origin, 1200, 1200, 2, Side::Buy, 1),
+        tick(1200),
+        start("low", low.clone(), 1),
+        start("high", high.clone(), 2),
+        tick(1400),
+        trade(2100, 2100, 3, Side::Buy, 100, 2u64, Some(false), 3, 0),
+        trade(2100, 2100, 4, Side::Sell, 80, 1u64, Some(false), 3, 1),
+        trade(2200, 2200, 5, Side::Buy, 150, 2u64, Some(false), 4, 0),
+        trade(2300, 2300, 6, Side::Buy, 300, 1u64, Some(false), 5, 0),
+        trade(2400, 2400, 7, Side::Buy, 9999, 1u64, Some(true), 6, 0),
+        trade(2500, 2200, 5, Side::Buy, 150, 2u64, Some(false), 7, 0),
+    ] {
+        assert!(
+            journal_input(&mut journal, &listener, input)?
+                .research_observations
+                .is_empty()
+        );
+    }
+    let live = journal_input(&mut journal, &listener, tick(3800))?.research_observations;
+    assert_eq!(live.len(), 2);
+    for o in &live {
+        let value = serde_json::to_value(o)?;
+        let facts = &value["facts"];
+        assert_eq!(facts["window"]["buy_notional"], "800");
+        assert_eq!(facts["window"]["sell_notional"], "80");
+        assert_eq!(facts["window"]["trade_count"], 4);
+        assert_eq!(facts["window"]["net_notional"], "720");
+        assert_eq!(facts["window"]["largest_notional"], "300");
+        assert_eq!(facts["window"]["largest_trade_received_ms"], 2200);
+        assert_eq!(facts["window"]["last_included_received_ms"], 2300);
+        assert_eq!(facts["window"]["complete"], true);
+        assert_eq!(facts["window"]["pressure_known"], true);
+        let source = facts["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["channel"] == "trades")
+            .unwrap();
+        assert_eq!(source["quality"], "ready");
+        assert_eq!(
+            source["last_successful_frame"],
+            serde_json::to_value(OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(2400))?
+        );
+        let book = facts["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["channel"] == "book")
+            .unwrap();
+        assert!(book["last_successful_frame"].is_null());
+
+        assert_eq!(facts["window"]["closed_at_ms"], 3800);
+        assert_eq!(facts["window"]["largest_trade"]["id"], "5");
+        assert_eq!(facts["window"]["largest_trade"]["price"], "150");
+        assert_eq!(facts["window"]["largest_trade"]["qty"], "2");
+        assert_eq!(facts["window"]["largest_trade"]["executed_at_ms"], 2200);
+        assert_eq!(facts["window"]["largest_trade"]["block_trade"], false);
+        assert_eq!(
+            facts["profile"],
+            serde_json::to_value(if o.profile_name.as_deref() == Some("low") {
+                &low
+            } else {
+                &high
+            })?
+        );
+        assert_eq!(value["block_notional"], "9999");
+    }
+    let late = journal_input(
+        &mut journal,
+        &listener,
+        trade(3900, 2600, 8, Side::Sell, 999, 1u64, Some(false), 8, 0),
+    )?;
+    assert!(late.research_late_trade);
+    assert!(late.research_observations.is_empty());
+    journal_input(
+        &mut journal,
+        &listener,
+        trade(4100, 4100, 9, Side::Buy, 2000, 1u64, None, 9, 0),
+    )?;
+    journal_input(
+        &mut journal,
+        &listener,
+        trade(4200, 4200, 10, Side::Buy, 400, 1u64, Some(false), 10, 0),
+    )?;
+    let unknown = journal_input(&mut journal, &listener, tick(5800))?.research_observations;
+    assert_eq!(unknown.len(), 2);
+    for o in &unknown {
+        assert!(o.signals.is_empty());
+        let value = serde_json::to_value(o)?;
+        assert_eq!(value["facts"]["window"]["pressure_known"], false);
+        assert_eq!(value["facts"]["window"]["buy_notional"], "400");
+        assert_eq!(value["facts"]["window"]["trade_count"], 1);
+    }
+    journal.finish()?;
+    let mut expected = live;
+    expected.extend(unknown);
+    assert_eq!(
+        serde_json::to_value(replay_research(path)?.observations)?,
+        serde_json::to_value(expected)?
+    );
+    Ok(())
+}
+
+#[test]
+fn previous_engine_does_not_invent_new_decision_facts() -> Result<(), Box<dyn std::error::Error>> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/control-v2.1.ndjson");
+    let report = replay_research(path)?;
+    assert_eq!(report.records, 8);
+    assert_eq!(report.observations.len(), 1);
+    assert!(report.observations[0].facts.is_none());
+    assert_eq!(report.observations[0].signals[0].available_at_ms, 2800);
+    assert!(
+        serde_json::to_value(&report.observations[0])?
+            .get("facts")
+            .is_none()
     );
     Ok(())
 }

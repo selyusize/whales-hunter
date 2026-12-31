@@ -1,5 +1,5 @@
 pub use crate::observation::entity::instrument_key::instrument_key::{
-    InstrumentKey, SourceChannel,
+    InstrumentKey, Quality, SourceChannel,
 };
 use crate::observation::entity::{
     book::book::Book,
@@ -13,17 +13,6 @@ use std::{
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Quality {
-    Connecting,
-    WarmingUp,
-    Ready,
-    Degraded,
-    Recovering,
-    Stale,
-}
 
 pub enum FeedInput {
     SubscriptionBoundary {
@@ -114,6 +103,7 @@ pub(crate) struct InstrumentState {
     pub heartbeat_quality: Quality,
     pub subscribed_at: Option<Instant>,
     pub last_seen: HashMap<SourceChannel, Instant>,
+    pub last_successful_received_at: HashMap<SourceChannel, OffsetDateTime>,
     pub last_book_sequence: Option<u64>,
     pub last_ticker_sequence: Option<u64>,
     pub last_heartbeat_id: Option<u64>,
@@ -148,6 +138,7 @@ impl InstrumentState {
             heartbeat_quality: Quality::Connecting,
             subscribed_at: None,
             last_seen: HashMap::new(),
+            last_successful_received_at: HashMap::new(),
             last_book_sequence: None,
             last_ticker_sequence: None,
             last_heartbeat_id: None,
@@ -308,11 +299,14 @@ impl InstrumentState {
             self.explicit_session = true;
             self.subscribed_at = None;
             self.last_seen.clear();
+            self.last_successful_received_at.clear();
             self.book_recovery = false;
             self.last_coinbase_trade_id = None;
         }
         if matches!(channel, SourceChannel::All | SourceChannel::Book) {
             self.last_seen.remove(&SourceChannel::Book);
+            self.last_successful_received_at
+                .remove(&SourceChannel::Book);
             self.book.reset();
             self.book_quality = Quality::Degraded;
             self.last_book_sequence = None;
@@ -322,20 +316,28 @@ impl InstrumentState {
             SourceChannel::All | SourceChannel::Trades | SourceChannel::Heartbeat
         ) {
             self.trades_quality = Quality::Degraded;
+            self.last_successful_received_at
+                .remove(&SourceChannel::Trades);
             self.trade_warmup_since = None;
             self.trade_warmup_trades = 0;
         }
         if matches!(channel, SourceChannel::All | SourceChannel::Ticker) {
             self.last_seen.remove(&SourceChannel::Ticker);
+            self.last_successful_received_at
+                .remove(&SourceChannel::Ticker);
             self.ticker.reset();
             self.ticker_quality = Quality::Degraded;
             self.last_ticker_sequence = None;
         }
         if matches!(channel, SourceChannel::All | SourceChannel::Liquidations) {
             self.liquidation_quality = Quality::Degraded;
+            self.last_successful_received_at
+                .remove(&SourceChannel::Liquidations);
         }
         if matches!(channel, SourceChannel::All | SourceChannel::Heartbeat) {
             self.heartbeat_quality = Quality::Degraded;
+            self.last_successful_received_at
+                .remove(&SourceChannel::Heartbeat);
             self.last_heartbeat_id = None;
         }
     }

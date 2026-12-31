@@ -89,7 +89,10 @@ pub use observation::entity::impact::impact::{
 pub use observation::service::context::context_at;
 pub use observation::service::impact::{impact_assessment, measure};
 
-pub use observation::entity::research::research::{ResearchObservation, ResearchProfile};
+pub use observation::entity::{
+    research::research::{DecisionSource, ResearchFacts, ResearchObservation, ResearchProfile},
+    window::window::WindowFacts,
+};
 
 pub use bootstrap::{compare_markets, rank_addresses, reconcile_position};
 pub use observation::command::{

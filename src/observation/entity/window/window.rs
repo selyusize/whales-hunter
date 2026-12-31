@@ -74,6 +74,23 @@ pub struct Correction {
     pub received_ms: Option<i64>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WindowFacts {
+    pub window_start_ms: i64,
+    pub window_ms: i64,
+    pub closed_at_ms: i64,
+    pub complete: bool,
+    pub pressure_known: bool,
+    pub buy_notional: Decimal,
+    pub sell_notional: Decimal,
+    pub net_notional: Decimal,
+    pub trade_count: u64,
+    pub largest_notional: Decimal,
+    pub largest_trade: Option<Trade>,
+    pub largest_trade_received_ms: Option<i64>,
+    pub last_included_received_ms: Option<i64>,
+}
+
 pub struct Window {
     key: InstrumentKey,
     start_ms: i64,
@@ -83,6 +100,10 @@ pub struct Window {
     step_ms: i64,
     valid: bool,
     totals: FlowTotals,
+    trade_count: u64,
+    largest_trade_key: Option<(String, Option<i64>)>,
+    largest_trade_received_ms: Option<i64>,
+    last_included_received_ms: Option<i64>,
     block_notional: Decimal,
     unknown_block_notional: Decimal,
     seen: HashMap<(String, Option<i64>), Trade>,
@@ -118,6 +139,10 @@ impl Window {
             step_ms,
             valid: true,
             totals: FlowTotals::default(),
+            trade_count: 0,
+            largest_trade_key: None,
+            largest_trade_received_ms: None,
+            last_included_received_ms: None,
             block_notional: Decimal::ZERO,
             unknown_block_notional: Decimal::ZERO,
             seen: HashMap::new(),
@@ -189,7 +214,20 @@ impl Window {
                 Ok(())
             })
         } else {
-            self.totals.record(&trade).map(|_| ())
+            let previous_largest = self.totals.largest;
+            self.totals.record(&trade).map(|amount| {
+                self.trade_count += 1;
+                if amount > previous_largest {
+                    self.largest_trade_key = Some(id.clone());
+                    self.largest_trade_received_ms = received_ms;
+                }
+                if let Some(received) = received_ms {
+                    self.last_included_received_ms = Some(
+                        self.last_included_received_ms
+                            .map_or(received, |last| last.max(received)),
+                    );
+                }
+            })
         };
         if let Err(error) = recorded {
             self.valid = false;
@@ -245,6 +283,32 @@ impl Window {
     pub(crate) fn totals(&self) -> &FlowTotals {
         &self.totals
     }
+    pub(crate) fn facts(&self) -> Result<WindowFacts, Error> {
+        let largest_trade = self
+            .largest_trade_key
+            .as_ref()
+            .map(|key| self.seen.get(key).cloned().ok_or(Error::Integrity))
+            .transpose()?;
+        if largest_trade.is_some() != (self.trade_count > 0) {
+            return Err(Error::Integrity);
+        }
+        Ok(WindowFacts {
+            window_start_ms: self.start_ms,
+            window_ms: self.duration_ms(),
+            closed_at_ms: self.closed_at_ms.ok_or(Error::Integrity)?,
+            complete: self.complete(),
+            pressure_known: self.pressure_known(),
+            buy_notional: self.totals.buy,
+            sell_notional: self.totals.sell,
+            net_notional: self.totals.net(),
+            trade_count: self.trade_count,
+            largest_notional: self.totals.largest,
+            largest_trade,
+            largest_trade_received_ms: self.largest_trade_received_ms,
+            last_included_received_ms: self.last_included_received_ms,
+        })
+    }
+
     pub fn trades(&self) -> impl Iterator<Item = &Trade> {
         self.seen.values().filter(|trade| {
             trade.block_trade != Some(true)

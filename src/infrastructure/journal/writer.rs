@@ -334,6 +334,7 @@ mod tests {
             unknown_block_notional: Decimal::ZERO,
             impact: None,
             context: Context::default(),
+            facts: None,
         });
         let mut limited =
             JournalWriter::create(&dir.path().join("limited.ndjson"), vec![], 4096, origin)?;

@@ -4,11 +4,11 @@ use crate::{
         book_history::book_history::BookHistory,
         context_history::context_history::{Context, ContextHistory},
         impact::impact::ImpactAssessment,
-        instrument_key::instrument_key::{InstrumentKey, SourceChannel},
+        instrument_key::instrument_key::{InstrumentKey, Quality, SourceChannel},
         market_event::market_event::Trade,
         profile::profile::Profile,
         signal::signal::Signal,
-        window::window::Window,
+        window::window::{Window, WindowFacts},
     },
 };
 use rust_decimal::Decimal;
@@ -36,6 +36,20 @@ impl ResearchProfile {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct DecisionSource {
+    pub channel: SourceChannel,
+    pub quality: Quality,
+    pub last_successful_frame: Option<time::OffsetDateTime>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResearchFacts {
+    pub profile: ResearchProfile,
+    pub window: WindowFacts,
+    pub sources: [DecisionSource; 5],
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ResearchObservation {
     pub id: String,
@@ -50,6 +64,8 @@ pub struct ResearchObservation {
     pub unknown_block_notional: Decimal,
     pub impact: Option<ImpactAssessment>,
     pub context: Context,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub facts: Option<ResearchFacts>,
 }
 
 impl ResearchObservation {

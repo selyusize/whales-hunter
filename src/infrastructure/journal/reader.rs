@@ -50,7 +50,7 @@ impl JournalReader {
                         || header.version != format::VERSION
                         || !matches!(
                             header.engine.as_str(),
-                            format::ENGINE | format::LEGACY_ENGINE
+                            format::ENGINE | format::PREVIOUS_ENGINE | format::LEGACY_ENGINE
                         )
                         || header.profiles_sha256 != format::digest(&header.profiles)?
                     {

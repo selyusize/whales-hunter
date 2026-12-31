@@ -9,7 +9,10 @@ use crate::{
                 TRADE_CACHE_LIMIT,
             },
             market_event::market_event::{MarketData, MarketVenue, UpdateKind},
-            research::research::{Activation, ResearchObservation, ResearchProfile, ResearchState},
+            research::research::{
+                Activation, DecisionSource, ResearchFacts, ResearchObservation, ResearchProfile,
+                ResearchState,
+            },
             signal::signal::Detector,
         },
         service::{context, flow, impact},
@@ -461,6 +464,25 @@ impl Handler {
                         && let Some(at) = observed_at
                     {
                         state.observe(channel, at);
+                        let quality = match channel {
+                            SourceChannel::Trades => state.trades_quality,
+                            SourceChannel::Book => state.book_quality,
+                            SourceChannel::Ticker => state.ticker_quality,
+                            SourceChannel::Liquidations => state.liquidation_quality,
+                            SourceChannel::Heartbeat => state.heartbeat_quality,
+                            SourceChannel::All => return Err(Error::Integrity),
+                        };
+                        if matches!(quality, Quality::Ready | Quality::WarmingUp)
+                            && let Some(received) = event
+                                .received_at
+                                .filter(|at| at.offset() == time::UtcOffset::UTC)
+                        {
+                            let last = state
+                                .last_successful_received_at
+                                .entry(channel)
+                                .or_insert(received);
+                            *last = (*last).max(received);
+                        }
                     }
                 }
             }
@@ -601,6 +623,25 @@ impl Handler {
                     unknown_block_notional: window.unknown_block_notional(),
                     impact: assessment,
                     context: context::context_at(now, &research.context),
+                    facts: Some(ResearchFacts {
+                        profile: research.config.clone(),
+                        window: window.facts()?,
+                        sources: [
+                            (SourceChannel::Trades, state.trades_quality),
+                            (SourceChannel::Book, state.book_quality),
+                            (SourceChannel::Ticker, state.ticker_quality),
+                            (SourceChannel::Liquidations, state.liquidation_quality),
+                            (SourceChannel::Heartbeat, state.heartbeat_quality),
+                        ]
+                        .map(|(channel, quality)| DecisionSource {
+                            channel,
+                            quality,
+                            last_successful_frame: state
+                                .last_successful_received_at
+                                .get(&channel)
+                                .copied(),
+                        }),
+                    }),
                 });
             }
             if flow_usable

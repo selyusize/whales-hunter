@@ -972,6 +972,21 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
         })
         .await?;
     assert_eq!(routes, vec![("one".into(), 3)]);
+    let facts = observation
+        .facts
+        .as_ref()
+        .expect("decision facts for applied revision");
+    assert_eq!(facts.window.trade_count, 1);
+    assert_eq!(facts.window.buy_notional, Decimal::from(100));
+    assert_eq!(facts.sources[0].channel, whales::SourceChannel::Trades);
+    assert_eq!(
+        facts.sources[0].last_successful_frame,
+        Some(time::OffsetDateTime::parse(
+            &timestamp,
+            &time::format_description::well_known::Rfc3339,
+        )?)
+    );
+
     let recorded = serde_json::to_value(&receipt)?;
     assert_eq!(recorded["observation_id"], observation.id);
     assert_eq!(recorded["session_id"], json!(source_generation.session));
@@ -1479,6 +1494,12 @@ async fn live_receipt_matches_verified_replay_after_clean_shutdown()
         panic!("no bound research");
     })
     .await?;
+    let facts = observation.facts.as_ref().expect("live decision facts");
+    assert_eq!(facts.window.trade_count, 1);
+    assert_eq!(facts.window.buy_notional, Decimal::from(100));
+    assert_eq!(facts.sources[0].channel, whales::SourceChannel::Trades);
+    assert_eq!(facts.sources[0].quality, whales::Quality::Ready);
+    assert!(facts.sources[0].last_successful_frame.is_some());
     let recorded = serde_json::to_value(&receipt)?;
     assert_eq!(recorded["journal_key"], "live/live.control.ndjson");
     assert_eq!(recorded["observation_id"], observation.id);

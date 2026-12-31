@@ -29,3 +29,14 @@ pub enum SourceChannel {
     Liquidations,
     Heartbeat,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quality {
+    Connecting,
+    WarmingUp,
+    Ready,
+    Degraded,
+    Recovering,
+    Stale,
+}
