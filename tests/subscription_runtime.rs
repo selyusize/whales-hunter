@@ -667,10 +667,32 @@ async fn database_polling_confirms_only_after_real_application_and_stops_on_loss
             .is_none()
     );
 
+    let (source_generation, routes, observation) = timeout(Duration::from_secs(3), async {
+        while let Some(notice) = rx.recv().await {
+            if let ApplicationNotice::BoundResearch {
+                observation,
+                source_generation,
+                candidates,
+            } = notice
+            {
+                return (source_generation, candidates, observation);
+            }
+        }
+        panic!("no bound research");
+    })
+    .await?;
+    assert_eq!(routes, vec![("one".into(), 3)]);
+    assert_eq!(source_generation.session.to_string(), old_session);
+    assert_eq!(
+        observation.activation_id,
+        Some(source_generation.activation)
+    );
     let rows: Value = db
         .query_one("SELECT rows FROM whales.runtime_watermark", &[])
         .await?
         .get(0);
+    assert_eq!(rows[0]["generation"], json!(source_generation.generation));
+    assert_eq!(rows[0]["activation"], json!(source_generation.activation));
     db.batch_execute("REVOKE SELECT ON whales.subscriptions FROM whales_apply")
         .await?;
     candidates(&mut rx, &[]).await;

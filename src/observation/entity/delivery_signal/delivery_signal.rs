@@ -435,6 +435,20 @@ pub struct Explanation {
     pub source_states: Vec<HistoricalSource>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceGeneration {
+    pub session: uuid::Uuid,
+    pub generation: uuid::Uuid,
+    pub activation: uuid::Uuid,
+}
+
+impl SourceGeneration {
+    pub fn valid(self) -> bool {
+        !self.session.is_nil() && !self.generation.is_nil() && !self.activation.is_nil()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SignalSnapshot {
@@ -447,6 +461,8 @@ pub(crate) struct SignalSnapshot {
     pub payload: Payload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<Explanation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_generation: Option<SourceGeneration>,
 }
 
 impl TryFrom<SignalSnapshot> for Signal {
@@ -461,8 +477,12 @@ impl TryFrom<SignalSnapshot> for Signal {
             value.received_at,
             value.payload,
         )?;
-        match value.explanation {
-            Some(explanation) => signal.with_explanation(explanation),
+        let signal = match value.explanation {
+            Some(explanation) => signal.with_explanation(explanation)?,
+            None => signal,
+        };
+        match value.source_generation {
+            Some(generation) => signal.with_source_generation(generation),
             None => Ok(signal),
         }
     }
@@ -479,6 +499,7 @@ pub struct Signal {
     received_at: OffsetDateTime,
     payload: Payload,
     explanation: Option<Explanation>,
+    source_generation: Option<SourceGeneration>,
 }
 
 fn token(value: &str) -> bool {
@@ -643,6 +664,7 @@ impl Signal {
             received_at,
             payload,
             explanation: None,
+            source_generation: None,
         })
     }
 
@@ -688,6 +710,26 @@ impl Signal {
         }
         self.explanation = Some(explanation);
         Ok(self)
+    }
+
+    pub fn with_source_generation(
+        mut self,
+        generation: SourceGeneration,
+    ) -> Result<Self, DeliveryError> {
+        if self.mode != Mode::Live || self.source_generation.is_some() || !generation.valid() {
+            return Err(DeliveryError::Invalid("source_generation"));
+        }
+        if let Payload::StreamStatus(data) = &self.payload
+            && uuid::Uuid::parse_str(&data.session_id).ok() != Some(generation.session)
+        {
+            return Err(DeliveryError::Invalid("status session"));
+        }
+        self.source_generation = Some(generation);
+        Ok(self)
+    }
+
+    pub fn source_generation(&self) -> Option<SourceGeneration> {
+        self.source_generation
     }
 
     pub fn explanation(&self) -> Option<&Explanation> {
@@ -736,6 +778,7 @@ impl Signal {
             received_at: self.received_at,
             payload: self.payload.clone(),
             explanation: self.explanation.clone(),
+            source_generation: self.source_generation,
         }
     }
 

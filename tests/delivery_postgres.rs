@@ -1,3 +1,4 @@
+mod proof_support;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use std::{collections::BTreeMap, str::FromStr};
 use time::{Duration, OffsetDateTime};
@@ -8,13 +9,15 @@ use whales::delivery::{
 };
 
 fn at(seconds: i64) -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(1_800_000_000 + seconds).unwrap()
+    OffsetDateTime::from_unix_timestamp(1_700_000_000 + seconds).unwrap()
 }
 
 fn signal(revision: u64, evidence: &str) -> Signal {
-    signal_at(revision, evidence, 0)
-        .with_explanation(context(0))
-        .unwrap()
+    proof_support::bound(
+        signal_at(revision, evidence, 0)
+            .with_explanation(context(0))
+            .unwrap(),
+    )
 }
 
 fn signal_at(revision: u64, evidence: &str, seconds: i64) -> Signal {
@@ -99,6 +102,7 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
     .await?;
     tx.commit().await?;
     drop(setup);
+    proof_support::refresh(&client).await?;
     client.batch_execute("CREATE FUNCTION whales.test_reject_outbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected rollback'; END; $$; CREATE TRIGGER test_rollback BEFORE INSERT ON whales.outbox FOR EACH ROW EXECUTE FUNCTION whales.test_reject_outbox()").await?;
     let app_pool = Pool::builder(Manager::new(app_config, NoTls))
         .max_size(4)
@@ -181,7 +185,8 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
     restarted.mark_sent(first.id()).await?;
     assert!(restarted.prepare(first.id(), at(3601)).await?.is_none());
     assert_eq!(restarted.pending_ids(10).await?.len(), 0);
-    let contextual = signal_at(1, "segment/10-20", 10).with_explanation(context(10))?;
+    let contextual =
+        proof_support::bound(signal_at(1, "segment/10-20", 10).with_explanation(context(10))?);
     assert!(matches!(
         repository
             .save_with_outbox(&signal_at(1, "segment/10-20", 10))
@@ -225,12 +230,14 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
     changed
         .calculation_parameters
         .insert("window_ms".into(), "2000".into());
-    let conflict = signal_at(1, "segment/10-20", 10).with_explanation(changed)?;
+    let conflict =
+        proof_support::bound(signal_at(1, "segment/10-20", 10).with_explanation(changed)?);
     assert!(matches!(
         repository.save_with_outbox(&conflict).await,
         Err(RepositoryError::Conflict)
     ));
-    let second = signal_at(2, "segment/10-20", 10).with_explanation(context(10))?;
+    let second =
+        proof_support::bound(signal_at(2, "segment/10-20", 10).with_explanation(context(10))?);
     assert!(matches!(
         repository.save_with_outbox(&second).await,
         Err(RepositoryError::Rejected(_))
@@ -259,6 +266,7 @@ async fn postgres_atomic_save_and_frozen_outbox() -> Result<(), Box<dyn std::err
             &[],
         )
         .await?;
+    proof_support::refresh(&client).await?;
     repository.save_with_outbox(&second).await?;
     assert_eq!(second.observation_id(), contextual.observation_id());
     assert_ne!(second.id(), contextual.id());

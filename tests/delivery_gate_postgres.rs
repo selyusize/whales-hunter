@@ -1,3 +1,4 @@
+mod proof_support;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use serde_json::json;
 use std::{collections::BTreeMap, str::FromStr};
@@ -10,7 +11,7 @@ use whales::delivery::{
 
 fn at(ms: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(
-        1_800_000_000_000_000_000 + i128::from(ms) * 1_000_000,
+        1_700_000_000_000_000_000 + i128::from(ms) * 1_000_000,
     )
     .unwrap()
 }
@@ -168,7 +169,7 @@ async fn current_revision_quality_and_expiry_gate() -> Result<(), Box<dyn std::e
     }
     let status_payload: Payload = serde_json::from_value(
         json!({"type":"observation.stream_status.v1","data":{
-            "subscription_id":"gate","applied_revision":1,"profile":"flow","venue":"bybit","market":"linear","symbol":"BTCUSDT","expires_at":at(1100).format(&time::format_description::well_known::Rfc3339)?,"quality":"gap","channel":"trades","session_id":"session-1","last_received_at":null,"reason":"disconnect"
+            "subscription_id":"gate","applied_revision":1,"profile":"flow","venue":"bybit","market":"linear","symbol":"BTCUSDT","expires_at":at(1100).format(&time::format_description::well_known::Rfc3339)?,"quality":"gap","channel":"trades","session_id":proof_support::generation().session.to_string(),"last_received_at":null,"reason":"disconnect"
         }}),
     )?;
     let mut overlong = serde_json::to_value(&status_payload)?;
@@ -207,9 +208,49 @@ async fn current_revision_quality_and_expiry_gate() -> Result<(), Box<dyn std::e
         repository.save_with_outbox(&too_long).await,
         Err(RepositoryError::Rejected("expiry_exceeds_max_age"))
     ));
+    assert!(
+        matches!(
+            repository.save_with_outbox(&first).await,
+            Err(RepositoryError::Rejected("source_generation_missing"))
+        ),
+        "unbound source generation accepted"
+    );
+    let first = proof_support::bound(first);
+    assert!(matches!(
+        repository.save_with_outbox(&first).await,
+        Err(RepositoryError::Rejected("source_watermark_missing"))
+    ));
+    proof_support::refresh(&db).await?;
+    let status = proof_support::bound(status);
+    db.execute(
+        "UPDATE whales.runtime_watermark SET rows=jsonb_set(rows,'{0,state}','\"stale\"')",
+        &[],
+    )
+    .await?;
     repository.save_with_outbox(&status).await?;
     assert!(repository.prepare(status.id(), at(120)).await?.is_some());
     repository.mark_sent(status.id()).await?;
+    assert!(matches!(
+        repository.save_with_outbox(&first).await,
+        Err(RepositoryError::Rejected("source_not_ready"))
+    ));
+    proof_support::refresh(&db).await?;
+    let wrong = signal(1, 60, "complete", true).with_source_generation(
+        whales::delivery::SourceGeneration {
+            activation: uuid::Uuid::new_v4(),
+            ..proof_support::generation()
+        },
+    )?;
+    assert!(matches!(
+        repository.save_with_outbox(&wrong).await,
+        Err(RepositoryError::Rejected("source_generation_mismatch"))
+    ));
+    db.execute("UPDATE whales.runtime_watermark SET rows=jsonb_set(rows,'{0,last_successful_frame}','\"2023-01-01T00:00:00Z\"')",&[]).await?;
+    assert!(matches!(
+        repository.save_with_outbox(&first).await,
+        Err(RepositoryError::Rejected("source_watermark_stale"))
+    ));
+    proof_support::refresh(&db).await?;
     repository.save_with_outbox(&first).await?;
     repository.save_with_outbox(&first).await?;
     let frozen = repository.prepare(first.id(), at(200)).await?.unwrap();
@@ -219,7 +260,7 @@ async fn current_revision_quality_and_expiry_gate() -> Result<(), Box<dyn std::e
     );
     assert!(frozen.event.expired_at(at(5000)));
 
-    let old = signal(1, 1000, "complete", true);
+    let old = proof_support::bound(signal(1, 1000, "complete", true));
     repository.save_with_outbox(&old).await?;
     assert!(repository.prepare(old.id(), at(2001)).await?.is_none());
     let row = db
@@ -230,9 +271,82 @@ async fn current_revision_quality_and_expiry_gate() -> Result<(), Box<dyn std::e
         .await?;
     assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("stale"));
     assert!(row.get::<_, Option<Vec<u8>>>(1).is_none());
-    let pending = signal(1, 2000, "complete", true);
+    let pending = proof_support::bound(signal(1, 2000, "complete", true));
     repository.save_with_outbox(&pending).await?;
 
+    for proof in [
+        whales::delivery::SourceGeneration {
+            session: uuid::Uuid::new_v4(),
+            ..proof_support::generation()
+        },
+        whales::delivery::SourceGeneration {
+            generation: uuid::Uuid::new_v4(),
+            ..proof_support::generation()
+        },
+    ] {
+        let wrong = signal(1, 2400, "complete", true).with_source_generation(proof)?;
+        assert!(matches!(
+            repository.save_with_outbox(&wrong).await,
+            Err(RepositoryError::Rejected("source_generation_mismatch"))
+        ));
+    }
+    let frozen_old = proof_support::bound(signal(1, 2450, "complete", true));
+    repository.save_with_outbox(&frozen_old).await?;
+    let frozen_payload = repository
+        .prepare(frozen_old.id(), at(2550))
+        .await?
+        .unwrap();
+    let replaced = proof_support::bound(signal(1, 2500, "complete", true));
+    repository.save_with_outbox(&replaced).await?;
+    db.execute("UPDATE whales.runtime_watermark SET rows=jsonb_set(rows,'{0,generation}',to_jsonb($1::text))",&[&uuid::Uuid::new_v4().to_string()]).await?;
+    assert!(repository.prepare(replaced.id(), at(2600)).await?.is_none());
+    assert!(
+        repository
+            .prepare(frozen_old.id(), at(2600))
+            .await?
+            .is_none()
+    );
+    let suppressed = db
+        .query_one(
+            "SELECT suppression_reason,prepared_payload FROM whales.outbox WHERE event_id=$1",
+            &[&frozen_old.id()],
+        )
+        .await?;
+    assert_eq!(suppressed.get::<_, String>(0), "source_generation_mismatch");
+    assert_eq!(
+        suppressed.get::<_, Vec<u8>>(1),
+        serde_json::to_vec(&frozen_payload.event)?
+    );
+
+    assert_eq!(
+        db.query_one(
+            "SELECT suppression_reason FROM whales.outbox WHERE event_id=$1",
+            &[&replaced.id()]
+        )
+        .await?
+        .get::<_, String>(0),
+        "source_generation_mismatch"
+    );
+    proof_support::refresh(&db).await?;
+    assert!(repository.prepare(replaced.id(), at(2600)).await?.is_none());
+    let expired = proof_support::bound(signal(1, 2700, "complete", true));
+    repository.save_with_outbox(&expired).await?;
+    db.execute(
+        "UPDATE whales.runtime_watermark SET lease_until=clock_timestamp()-interval '1 second'",
+        &[],
+    )
+    .await?;
+    assert!(repository.prepare(expired.id(), at(2800)).await?.is_none());
+    assert_eq!(
+        db.query_one(
+            "SELECT suppression_reason FROM whales.outbox WHERE event_id=$1",
+            &[&expired.id()]
+        )
+        .await?
+        .get::<_, String>(0),
+        "source_watermark_missing"
+    );
+    proof_support::refresh(&db).await?;
     let mut disabled = spec.clone();
     disabled["enabled"] = json!(false);
     let tx = db.transaction().await?;
@@ -308,14 +422,15 @@ async fn current_revision_quality_and_expiry_gate() -> Result<(), Box<dyn std::e
     )
     .await?;
     tx.commit().await?;
-    let degraded = signal_with_source(
+    proof_support::refresh(&db).await?;
+    let degraded = proof_support::bound(signal_with_source(
         3,
         5000,
         "degraded",
         true,
         DataQuality::Degraded,
         Some(at(5100)),
-    );
+    ));
     repository.save_with_outbox(&degraded).await?;
     assert!(repository.prepare(degraded.id(), at(5200)).await?.is_some());
     let mut contradictory = signal_with_source(3, 6000, "complete", true, DataQuality::Gap, None)

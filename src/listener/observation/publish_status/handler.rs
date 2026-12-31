@@ -1,5 +1,5 @@
 pub use crate::observation::command::publish_status::command::{
-    Binding, Instrument, State, StatusInput,
+    Binding, Instrument, SourceGeneration, State, StatusInput,
 };
 use crate::observation::{
     command::publish_status::{command::Command, handler::Handler},

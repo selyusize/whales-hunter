@@ -3,7 +3,7 @@ use crate::observation::{
         delivery_signal::{Event, Mode, Signal, SignalSnapshot},
         repository::{PreparedEvent, Repository},
     },
-    entity::subscription::subscription::Spec,
+    entity::subscription::{subscription::Spec, watermark::Instrument},
     error::RepositoryError,
 };
 use async_trait::async_trait;
@@ -68,6 +68,41 @@ async fn current_spec(
     Ok(Some(spec))
 }
 
+async fn current_watermark_rejection(
+    tx: &tokio_postgres::Transaction<'_>,
+    signal: &Signal,
+    spec: &Spec,
+) -> Result<Option<&'static str>, RepositoryError> {
+    if signal.source_generation().is_none() {
+        return Ok(Some("source_generation_missing"));
+    }
+    if spec.venue != crate::MarketVenue::Bybit {
+        return Ok(Some("source_watermark_unsupported"));
+    }
+    let Some(row)=tx.query_opt(
+        "SELECT session_id::text,captured_at,clock_timestamp(),rows FROM whales.runtime_watermark WHERE venue='bybit' AND sequence>0 AND lease_until>clock_timestamp()",
+        &[],
+    ).await.map_err(db_error)? else {return Ok(Some("source_watermark_missing"));};
+    let session = uuid::Uuid::parse_str(&row.try_get::<_, String>(0).map_err(db_error)?)
+        .map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
+    let captured: OffsetDateTime = row.try_get(1).map_err(db_error)?;
+    let now: OffsetDateTime = row.try_get(2).map_err(db_error)?;
+    let rows: Vec<Instrument> = serde_json::from_value(row.try_get(3).map_err(db_error)?)
+        .map_err(|e| RepositoryError::Corrupt(e.to_string()))?;
+    let (id, revision) = signal.subscription_revision();
+    let (_, _, symbol, _) = signal.target();
+    let mut matching = rows
+        .iter()
+        .filter(|r| r.id == id && r.revision == revision && r.symbol == symbol);
+    let Some(row) = matching.next() else {
+        return Ok(Some("source_watermark_missing"));
+    };
+    if matching.next().is_some() || rows.len() > 4096 || !row.valid(captured) {
+        return Err(RepositoryError::Corrupt("source watermark".into()));
+    }
+    Ok(row.delivery_rejection(spec, signal, session, now))
+}
+
 pub(crate) fn canonical_body(snapshot_json: &Value) -> Result<Value, RepositoryError> {
     let mut observation = serde_json::json!({
         "occurred_at": snapshot_json["occurred_at"],
@@ -76,6 +111,9 @@ pub(crate) fn canonical_body(snapshot_json: &Value) -> Result<Value, RepositoryE
     });
     if let Some(explanation) = snapshot_json.get("explanation") {
         observation["explanation"] = explanation.clone();
+    }
+    if let Some(generation) = snapshot_json.get("source_generation") {
+        observation["source_generation"] = generation.clone();
     }
     let data = observation
         .pointer_mut("/payload/data")
@@ -105,6 +143,9 @@ impl Repository for PostgresRepository {
             let tx = client.transaction().await.map_err(db_error)?;
             let spec = current_spec(&tx, signal).await?.ok_or(RepositoryError::Rejected("subscription_not_current"))?;
             if let Some(reason) = spec.delivery_rejection(signal, snapshot.received_at) {
+                return Err(RepositoryError::Rejected(reason));
+            }
+            if let Some(reason)=current_watermark_rejection(&tx,signal,&spec).await? {
                 return Err(RepositoryError::Rejected(reason));
             }
             tx.execute(
@@ -186,7 +227,10 @@ impl Repository for PostgresRepository {
                 signal.event_at(now).map_err(|_| RepositoryError::Rejected("published_at"))?
             };
             let rejection = match current_spec(&tx, &signal).await? {
-                Some(spec) => spec.delivery_rejection(&signal, event.published_at()),
+                Some(spec) => match spec.delivery_rejection(&signal,event.published_at()) {
+                    Some(reason)=>Some(reason),
+                    None=>current_watermark_rejection(&tx,&signal,&spec).await?,
+                },
                 None => Some("subscription_not_current"),
             };
             if let Some(reason) = rejection {

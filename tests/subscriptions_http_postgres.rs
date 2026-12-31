@@ -1,3 +1,4 @@
+mod proof_support;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -158,6 +159,7 @@ async fn real_http_process_restart_preserves_authorized_declaration()
         .await?;
     assert_eq!(second_declaration.status(), StatusCode::OK);
     owner_pool.get().await?.execute("UPDATE whales.subscriptions SET applied_revision=1 WHERE id IN ('http-restart','http-restart-second')",&[]).await?;
+    proof_support::refresh(&owner_pool.get().await?).await?;
     let mut first = first;
     first["applied_revision"] = json!(1);
     first["instruments"][0]["state"] = json!("unknown");
@@ -317,6 +319,7 @@ async fn real_http_process_restart_preserves_authorized_declaration()
         true,
         Audience::Operational,
     )?;
+    proof_support::refresh(&owner_pool.get().await?).await?;
     history.save_with_outbox(&tied).await?;
     history
         .prepare(tied.id(), at(21) + time::Duration::nanoseconds(123))
@@ -339,6 +342,14 @@ async fn real_http_process_restart_preserves_authorized_declaration()
             assert_eq!(page["next_cursor"], Value::Null);
         }
     }
+    owner_pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE whales.runtime_watermark SET lease_until=clock_timestamp()-interval '1 second'",
+            &[],
+        )
+        .await?;
     drop(server);
     let _server = start(&bind, &credentials, &dsn, &client, &url).await?;
     let read = client.get(&url).bearer_auth(ALICE).send().await?;
@@ -381,7 +392,7 @@ async fn real_http_process_restart_preserves_authorized_declaration()
 }
 
 fn at(seconds: i64) -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(1_800_000_000 + seconds).unwrap()
+    OffsetDateTime::from_unix_timestamp(1_700_000_000 + seconds).unwrap()
 }
 
 fn historical_signal(
@@ -420,16 +431,18 @@ fn historical_signal_at(
     if !context {
         return Ok(signal);
     }
-    Ok(signal.with_explanation(Explanation {
-        calculation_parameters: BTreeMap::from([("window_ms".into(), "1000".into())]),
-        source_states: vec![HistoricalSource {
-            venue: whales::MarketVenue::Bybit,
-            market: Market::Linear,
-            symbol: "BTCUSDT".into(),
-            channel: Channel::Trades,
-            quality: DataQuality::Complete,
-            last_successful_frame: Some(received),
-            reason: None,
-        }],
-    })?)
+    Ok(proof_support::bound(signal.with_explanation(
+        Explanation {
+            calculation_parameters: BTreeMap::from([("window_ms".into(), "1000".into())]),
+            source_states: vec![HistoricalSource {
+                venue: whales::MarketVenue::Bybit,
+                market: Market::Linear,
+                symbol: "BTCUSDT".into(),
+                channel: Channel::Trades,
+                quality: DataQuality::Complete,
+                last_successful_frame: Some(received),
+                reason: None,
+            }],
+        },
+    )?))
 }

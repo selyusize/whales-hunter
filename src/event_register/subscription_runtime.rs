@@ -1,14 +1,14 @@
 use super::concurrent_journal_input;
 use crate::{
-    Error, FeedInput, IngestHandler, IngestListener, IngestResult, InstrumentKey, JournalWriter,
-    MarketData, MarketKind, MarketVenue, Quality, RecorderConfig, ResearchObservation,
-    SourceChannel, Venue,
+    Error, FeedInput, FlowDetector, IngestHandler, IngestListener, IngestResult, InstrumentKey,
+    JournalWriter, MarketData, MarketKind, MarketVenue, Quality, RecorderConfig,
+    ResearchObservation, SourceChannel, Venue,
     infrastructure::stream::dynamic::{self, TransportNotice},
     listener::observation::apply_subscription::handler::{
         Declaration, Input, Listener, Operation, Request,
     },
     listener::observation::publish_status::handler::{
-        Binding, Instrument, Listener as StatusListener, State, StatusInput,
+        Binding, Instrument, Listener as StatusListener, SourceGeneration, State, StatusInput,
     },
 };
 use std::{
@@ -26,7 +26,15 @@ const SNAPSHOT_LEASE: Duration = Duration::from_secs(10);
 pub enum ApplicationNotice {
     Candidates(Vec<(String, u64)>),
     Research(Box<ResearchObservation>),
-    Closed { session: Uuid, reason: &'static str },
+    BoundResearch {
+        observation: Box<ResearchObservation>,
+        source_generation: SourceGeneration,
+        candidates: Vec<(String, u64)>,
+    },
+    Closed {
+        session: Uuid,
+        reason: &'static str,
+    },
 }
 
 pub(crate) enum Snapshots {
@@ -268,6 +276,7 @@ pub(crate) async fn run(
             }
             let mut command=None;
             let mut refresh_status=false;
+            let mut research_notices=Vec::new();
             tokio::select! {
                 _ = tokio::time::sleep_until((snapshot_at.unwrap_or(started_at) + SNAPSHOT_LEASE).into()) => {
                     return Err(Error::Integrity);
@@ -362,7 +371,30 @@ pub(crate) async fn run(
                         return Err(Error::Integrity);
                     }
                     for observation in result.research_observations {
-                        notices.try_send(ApplicationNotice::Research(Box::new(observation))).map_err(|_|Error::Capacity)?;
+                        let binding = if status_claimed && !result.ignored && result.flow_usable && last_trade.is_some()
+                            && session==Some(result.session_id) && observed_at.elapsed()<Duration::from_secs(2)
+                            && let (Some(generation),Some(activation),Some(profile))=(generation,observation.activation_id,observation.profile_name.as_ref())
+                            && physical.get(&observation.key)==Some(&generation)
+                            && activations.get(&(observation.key.clone(),profile.clone()))==Some(&activation)
+                            && observation.key==result.key
+                            && let Some(ready)=result.named_detectors.get(profile)
+                            && ready.profile_configured
+                        {
+                            let matched=bindings.iter().filter(|b|b.key==observation.key && b.profile==*profile &&
+                                (!b.single||ready.single_eligible) && (!b.net||ready.net_eligible) &&
+                                observation.signals.iter().any(|signal|match signal.detector {
+                                    FlowDetector::Single=>b.single,FlowDetector::Net=>b.net,
+                                })
+                            ).map(|b|(b.id.clone(),b.revision)).collect::<Vec<_>>();
+                            (!matched.is_empty()).then_some((SourceGeneration{session:result.session_id,generation,activation},matched))
+                        } else {None};
+                        research_notices.push(match binding {
+                            Some((source_generation,candidates))=>{
+                                refresh_status=true;
+                                ApplicationNotice::BoundResearch{observation:Box::new(observation),source_generation,candidates}
+                            }
+                            None=>ApplicationNotice::Research(Box::new(observation)),
+                        });
                     }
                 }
                 _=workers.join_next()=>{
@@ -407,6 +439,9 @@ pub(crate) async fn run(
             }
             if refresh_status && let Some(status)=&status && status_claimed {
                 publish_status(status,session.ok_or(Error::Integrity)?,&mut sequence,&bindings,&views,&physical,&activations).await?;
+            }
+            for notice in research_notices {
+                notices.try_send(notice).map_err(|_|Error::Capacity)?;
             }
         }
     }.await;

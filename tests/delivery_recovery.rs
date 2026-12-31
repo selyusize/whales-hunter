@@ -1,3 +1,4 @@
+mod proof_support;
 use async_nats::{
     ConnectOptions,
     header::NATS_MESSAGE_ID,
@@ -22,7 +23,7 @@ use whales::delivery::{
 };
 
 fn at(seconds: i64) -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(1_800_000_000 + seconds).unwrap()
+    OffsetDateTime::from_unix_timestamp(1_700_000_000 + seconds).unwrap()
 }
 
 fn signal_for_revision(revision: u64) -> Signal {
@@ -34,35 +35,37 @@ fn signal_for_revision(revision: u64) -> Signal {
             "market":"linear", "symbol":"BTCUSDT", "window_ms":1000, "taker_side":"Buy",
             "buy_usdt":"20","sell_usdt":"2","net_usdt":"18",
             "threshold_usdt":"10","trade_count":2,"quality":"complete",
-            "evidence_ref":"segment/1-2","expires_at":"2027-01-15T08:00:02Z"
+            "evidence_ref":"segment/1-2","expires_at":at(2).format(&time::format_description::well_known::Rfc3339).unwrap()
         }
     }))
     .unwrap();
-    Signal::new(
-        Mode::Live,
-        Audience::Operational,
-        "recovery-trace".into(),
-        at(0),
-        at(1),
-        payload,
+    proof_support::bound(
+        Signal::new(
+            Mode::Live,
+            Audience::Operational,
+            "recovery-trace".into(),
+            at(0),
+            at(1),
+            payload,
+        )
+        .unwrap()
+        .with_explanation(Explanation {
+            calculation_parameters: std::collections::BTreeMap::from([(
+                "window_ms".into(),
+                "1000".into(),
+            )]),
+            source_states: vec![HistoricalSource {
+                venue: whales::MarketVenue::Bybit,
+                market: Market::Linear,
+                symbol: "BTCUSDT".into(),
+                channel: Channel::Trades,
+                quality: DataQuality::Complete,
+                last_successful_frame: Some(at(1)),
+                reason: None,
+            }],
+        })
+        .unwrap(),
     )
-    .unwrap()
-    .with_explanation(Explanation {
-        calculation_parameters: std::collections::BTreeMap::from([(
-            "window_ms".into(),
-            "1000".into(),
-        )]),
-        source_states: vec![HistoricalSource {
-            venue: whales::MarketVenue::Bybit,
-            market: Market::Linear,
-            symbol: "BTCUSDT".into(),
-            channel: Channel::Trades,
-            quality: DataQuality::Complete,
-            last_successful_frame: Some(at(1)),
-            reason: None,
-        }],
-    })
-    .unwrap()
 }
 
 fn pools() -> Result<(Pool, Pool), Box<dyn std::error::Error + Send + Sync>> {
@@ -356,6 +359,7 @@ accounts {{
 
     let repository = PostgresRepository::new(app);
     let signal = signal_for_revision(1);
+    proof_support::refresh(&db).await?;
     SaveHandler::new(&repository)
         .handle(SaveCommand {
             signal: signal.clone(),
@@ -371,6 +375,7 @@ accounts {{
             .await
             .is_err()
     );
+    proof_support::refresh(&db).await?;
     let prepared = repository.prepare(signal.id(), at(2)).await?.unwrap();
     assert_eq!(prepared.event.published_at(), at(1));
     assert_eq!(
@@ -381,6 +386,7 @@ accounts {{
     drop(repository);
 
     let _broker = start_broker(Path::new(&binary), &config, port).await?;
+    proof_support::refresh(&db).await?;
     let status = Command::new(std::env::current_exe()?)
         .args([
             "--ignored",
@@ -407,6 +413,7 @@ accounts {{
     consume_one(&url, &control, &prepared.event).await?;
     drop(control);
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    proof_support::refresh(&db).await?;
     assert_eq!(
         PublishHandler::new(&restarted, &publisher(&url).await?)
             .handle(PublishCommand {
@@ -454,6 +461,7 @@ accounts {{
     );
     db.batch_execute("BEGIN; UPDATE whales.subscriptions SET desired_revision=2 WHERE id='recovery-watch'; INSERT INTO whales.subscription_revisions(id,revision,spec) SELECT id,2,spec FROM whales.subscription_revisions WHERE id='recovery-watch' AND revision=1; UPDATE whales.subscriptions SET applied_revision=2 WHERE id='recovery-watch'; COMMIT;").await?;
     let pending = signal_for_revision(2);
+    proof_support::refresh(&db).await?;
     restarted.save_with_outbox(&pending).await?;
     db.batch_execute("BEGIN; UPDATE whales.subscriptions SET desired_revision=3 WHERE id='recovery-watch'; INSERT INTO whales.subscription_revisions(id,revision,spec) SELECT id,3,jsonb_set(spec,'{enabled}','false') FROM whales.subscription_revisions WHERE id='recovery-watch' AND revision=2; COMMIT;").await?;
     assert_eq!(
