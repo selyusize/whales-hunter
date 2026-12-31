@@ -3,7 +3,8 @@ use crate::infrastructure::archive::journal_catalog;
 use crate::{
     Error,
     observation::entity::{
-        instrument::instrument::FeedInput, journal_input::journal_input::CapturedInput,
+        instrument::instrument::FeedInput,
+        journal_input::journal_input::{CapturedInput, TransportCommand},
         research::research::ResearchProfile,
     },
 };
@@ -131,6 +132,14 @@ impl JournalWriter {
             return Err(Error::Integrity);
         }
         CapturedInput::capture(input, self.origin)
+    }
+
+    pub fn append_transport(&mut self, command: TransportCommand) -> Result<(), Error> {
+        if self.failed || self.finished {
+            return Err(Error::Integrity);
+        }
+        let input = CapturedInput::transport(command, self.origin)?;
+        self.append(input, &())
     }
 
     pub fn append(&mut self, input: CapturedInput, result: &impl Serialize) -> Result<(), Error> {

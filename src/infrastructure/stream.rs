@@ -32,7 +32,13 @@ pub(crate) enum Event<'a> {
 
 enum Input {
     Connected,
-    Control(crate::observation::entity::subscription::application::Request),
+    Control(
+        crate::observation::entity::subscription::application::Request,
+        u64,
+        time::OffsetDateTime,
+        Instant,
+    ),
+    Sent(Value, u64, time::OffsetDateTime, Instant),
     Frame(RawFrame, Instant),
     Tick(Instant),
 }
@@ -117,7 +123,9 @@ pub(crate) async fn run_with_sink(
                     }
                 }
                 let (frame, at) = match input {
-                    Input::Connected | Input::Control(_) => return Err(Error::Integrity),
+                    Input::Connected | Input::Control(..) | Input::Sent(..) => {
+                        return Err(Error::Integrity);
+                    }
                     Input::Frame(frame, at) => (frame, at),
                     Input::Tick(at) => {
                         if !current.queue_overflow

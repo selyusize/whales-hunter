@@ -40,7 +40,7 @@ pub(crate) enum Response {
 pub(crate) struct Control {
     session: Uuid,
     seen: HashMap<Uuid, Request>,
-    pending: HashMap<String, (Request, Instant)>,
+    pending: HashMap<String, (Request, Instant, bool)>,
     active: HashMap<String, InstrumentKey>,
 }
 
@@ -59,7 +59,8 @@ impl Control {
             return Ok(None);
         }
         let symbol = &request.key.symbol;
-        if request.key.venue != MarketVenue::Bybit
+        if request.id.is_nil()
+            || request.key.venue != MarketVenue::Bybit
             || request.key.market != MarketKind::LinearPerpetual
             || !matches!(symbol.as_str(), "BTCUSDT" | "ETHUSDT")
         {
@@ -88,26 +89,68 @@ impl Control {
         );
         self.seen.insert(request.id, request.clone());
         self.pending
-            .insert(symbol.clone(), (request, at + ACK_WAIT));
+            .insert(symbol.clone(), (request, at + ACK_WAIT, false));
         Ok(Some(message))
+    }
+
+    pub fn sent(&mut self, message: &Value) -> Result<Request, Error> {
+        let id = dynamic_id(message).ok_or(Error::Integrity)?;
+        let request = self.seen.get(&id).ok_or(Error::Integrity)?;
+        let Some((pending, _, sent)) = self.pending.get_mut(&request.key.symbol) else {
+            return Err(Error::Integrity);
+        };
+        let operation = match request.operation {
+            Operation::Subscribe => "subscribe",
+            Operation::Unsubscribe => "unsubscribe",
+            _ => return Err(Error::Integrity),
+        };
+        if pending != request
+            || *sent
+            || *message
+                != subscription_message(
+                    operation,
+                    &CHANNELS,
+                    &[request.key.symbol.as_str()],
+                    &id.simple().to_string(),
+                )
+        {
+            return Err(Error::Integrity);
+        }
+        *sent = true;
+        Ok(request.clone())
     }
 
     pub fn response(&mut self, value: &Value, at: Instant) -> Response {
         let Some(id) = dynamic_id(value) else {
             return Response::NotControl;
         };
+        self.acknowledge(
+            id,
+            value["op"].as_str(),
+            value["success"].as_bool() == Some(true),
+            at,
+        )
+    }
+
+    pub(crate) fn acknowledge(
+        &mut self,
+        id: Uuid,
+        operation: Option<&str>,
+        success: bool,
+        at: Instant,
+    ) -> Response {
         let Some(symbol) = self
             .pending
             .iter()
-            .find_map(|(symbol, (request, _))| (request.id == id).then(|| symbol.clone()))
+            .find_map(|(symbol, (request, _, _))| (request.id == id).then(|| symbol.clone()))
         else {
-            return if matches!(value["op"].as_str(), Some("subscribe" | "unsubscribe")) {
+            return if matches!(operation, Some("subscribe" | "unsubscribe")) {
                 Response::Stale
             } else {
                 Response::NotControl
             };
         };
-        let Some((request, deadline)) = self.pending.remove(&symbol) else {
+        let Some((request, deadline, sent)) = self.pending.remove(&symbol) else {
             return Response::NotControl;
         };
         let expected = match request.operation {
@@ -115,8 +158,7 @@ impl Control {
             Operation::Unsubscribe => "unsubscribe",
             _ => return Response::NotControl,
         };
-        let accepted =
-            at < deadline && value["op"] == expected && value["success"].as_bool() == Some(true);
+        let accepted = sent && at < deadline && operation == Some(expected) && success;
         if accepted {
             if expected == "subscribe" {
                 self.active.insert(symbol, request.key.clone());
@@ -128,7 +170,9 @@ impl Control {
     }
 
     pub fn expired(&self, at: Instant) -> bool {
-        self.pending.values().any(|(_, deadline)| at >= *deadline)
+        self.pending
+            .values()
+            .any(|(_, deadline, _)| at >= *deadline)
     }
 
     pub fn admitted(&self, symbol: &str) -> Option<&InstrumentKey> {
@@ -136,5 +180,36 @@ impl Control {
             return None;
         }
         self.active.get(symbol)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ack_cannot_activate_a_command_not_sent_on_socket() {
+        let session = Uuid::new_v4();
+        let request = Request {
+            session,
+            id: Uuid::new_v4(),
+            key: InstrumentKey {
+                venue: MarketVenue::Bybit,
+                market: MarketKind::LinearPerpetual,
+                symbol: "BTCUSDT".into(),
+            },
+            operation: Operation::Subscribe,
+        };
+        let mut control = Control::new(session);
+        let at = Instant::now();
+        control.request(request.clone(), at).unwrap().unwrap();
+        let ack = serde_json::json!({"req_id": request.id.simple().to_string(), "op":"subscribe", "success":true});
+        assert!(matches!(
+            control.response(&ack, at),
+            Response::Ack {
+                accepted: false,
+                ..
+            }
+        ));
+        assert!(control.admitted("BTCUSDT").is_none());
     }
 }

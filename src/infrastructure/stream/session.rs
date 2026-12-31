@@ -90,10 +90,11 @@ pub(super) async fn receive(
             }
             command=async { match controls.as_mut() { Some(rx)=>rx.recv().await, None=>std::future::pending().await } }, if dynamic=>{
                 let Some(command)=command else {break "control_closed";};
-                if tx.try_send(Input::Control(command)).is_err(){break "queue";}
+                if tx.try_send(Input::Control(command,sequence,OffsetDateTime::now_utc(),std::time::Instant::now())).is_err(){break "queue";}
             }
             Some(request)=requests.recv()=>{
                 if !matches!(timeout(Duration::from_secs(5),socket.send(Message::text(request.to_string()))).await,Ok(Ok(()))){break if dynamic {"control_send"} else {"recovery_send"};}
+                if dynamic && tx.try_send(Input::Sent(request,sequence,OffsetDateTime::now_utc(),std::time::Instant::now())).is_err(){break "queue";}
             }
             _=tick.tick()=>{ if tx.try_send(Input::Tick(std::time::Instant::now())).is_err(){break "queue";} }
             item=socket.next()=>{

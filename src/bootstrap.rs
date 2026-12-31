@@ -332,6 +332,10 @@ pub struct JournalReplayReport {
     pub records: u64,
     pub profile_sha256: String,
     pub final_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_commands_sent: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_commands_acknowledged: Option<u64>,
     pub raw_events_verified: Option<u64>,
     pub raw_gaps_observed: Option<u64>,
     pub observations: Vec<crate::ResearchObservation>,
@@ -361,6 +365,7 @@ pub fn replay_research_with_archives(
     let mut raw = std::collections::HashMap::new();
     let mut raw_gaps = 0u64;
     let mut raw_verified = 0u64;
+    let mut transport = infrastructure::journal::transport::Proof::default();
     let mut continuity = Continuity::default();
     let source = ArchiveReplay(None);
     for segment in segments {
@@ -408,6 +413,12 @@ pub fn replay_research_with_archives(
                 format::Entry::Record(record) => record,
             };
             let listener = listener.as_ref().ok_or(Error::Integrity)?;
+            if transport.observe(&record.input, origin)? {
+                if format::digest(&())? != record.result_sha256 {
+                    return Err(Error::Integrity);
+                }
+                return Ok(());
+            }
             if verify_raw && let Some(event) = record.input.event() {
                 let reference = (
                     event.venue,
@@ -498,6 +509,8 @@ pub fn replay_research_with_archives(
         records,
         profile_sha256,
         final_sha256,
+        transport_commands_sent: transport.has_commands().then_some(transport.sent),
+        transport_commands_acknowledged: transport.has_commands().then_some(transport.acknowledged),
         raw_events_verified: verify_raw.then_some(raw_verified),
         raw_gaps_observed: verify_raw.then_some(raw_gaps),
         observations,

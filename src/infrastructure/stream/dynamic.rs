@@ -10,7 +10,10 @@ use crate::{
             socket,
         },
     },
-    observation::entity::subscription::application::Request,
+    observation::entity::{
+        journal_input::journal_input::TransportCommand,
+        subscription::application::{Operation, Request},
+    },
 };
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -72,16 +75,59 @@ pub(crate) async fn run(
                     }
                     None
                 }
-                Input::Control(request) => {
+                Input::Control(request, after_frame, captured_at, at) => {
                     if failure.is_none() {
-                        match control.request(request, std::time::Instant::now()) {
+                        match control.request(request.clone(), at) {
                             Ok(Some(message)) => {
-                                if outbound.try_send(message).is_err() {
+                                if ticks
+                                    && notify
+                                        .try_send(TransportNotice::Command(TransportCommand {
+                                            key: request.key.clone(),
+                                            session_id,
+                                            request_id: request.id,
+                                            subscribe: request.operation == Operation::Subscribe,
+                                            sent: false,
+                                            after_frame,
+                                            captured_at,
+                                            at,
+                                            payload: message.to_string(),
+                                        }))
+                                        .is_err()
+                                {
+                                    failure = Some("control_notice");
+                                } else if outbound.try_send(message).is_err() {
                                     failure = Some("control_send");
                                 }
                             }
                             Ok(None) => {}
                             Err(_) => failure = Some("control_request"),
+                        }
+                    }
+                    None
+                }
+                Input::Sent(message, after_frame, captured_at, at) => {
+                    if failure.is_none() {
+                        match control.sent(&message) {
+                            Ok(request) => {
+                                if ticks
+                                    && notify
+                                        .try_send(TransportNotice::Command(TransportCommand {
+                                            key: request.key,
+                                            session_id,
+                                            request_id: request.id,
+                                            subscribe: request.operation == Operation::Subscribe,
+                                            sent: true,
+                                            after_frame,
+                                            captured_at,
+                                            at,
+                                            payload: message.to_string(),
+                                        }))
+                                        .is_err()
+                                {
+                                    failure = Some("control_notice");
+                                }
+                            }
+                            Err(_) => failure = Some("control_send"),
                         }
                     }
                     None

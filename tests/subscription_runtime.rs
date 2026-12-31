@@ -203,7 +203,74 @@ async fn automatic_runtime_reconciles_real_ws_and_resubscribe_generation()
     candidates(&mut rx, &[("one", 3), ("two", 2)]).await;
     shutdown_tx.send(true)?;
     task.await??;
+    let journal_rows: Vec<Value> = std::fs::read_to_string(&journal_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let segments = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "zst"))
+        .collect::<Vec<_>>();
+    let frames = segments
+        .iter()
+        .map(|p| whales::read_segment(p))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let commands: Vec<_> = journal_rows
+        .iter()
+        .filter_map(|row| {
+            let input = &row["data"]["input"];
+            (input["kind"] == "transport_command").then_some(input)
+        })
+        .collect();
+    assert_eq!(
+        commands.len(),
+        6,
+        "every queued and physically sent command must be journaled"
+    );
+    for (pair, wire) in commands.as_chunks::<2>().0.iter().zip([wire, wire2, wire3]) {
+        assert_eq!(pair[0]["sent"], false);
+        assert_eq!(pair[1]["sent"], true);
+        assert_eq!(pair[0]["request_id"], pair[1]["request_id"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(pair[1]["payload"].as_str().unwrap())?,
+            wire
+        );
+        assert!(pair[0]["after_frame"].as_u64() <= pair[1]["after_frame"].as_u64());
+        let ack = journal_rows
+            .iter()
+            .find(|row| {
+                row["data"]["input"]["kind"] == "subscription_boundary"
+                    && row["data"]["input"]["request_id"] == pair[1]["request_id"]
+            })
+            .unwrap();
+        assert!(ack["data"]["input"]["frame_sequence"].as_u64() > pair[1]["after_frame"].as_u64());
+        assert!(ack["data"]["input"]["offset_ns"].as_u64() >= pair[1]["offset_ns"].as_u64());
+        let boundary = &ack["data"]["input"];
+        let raw = frames
+            .iter()
+            .find(|frame| Some(frame.sequence) == boundary["frame_sequence"].as_u64())
+            .unwrap();
+        let response: Value = serde_json::from_str(&raw.payload)?;
+        assert_eq!(response["req_id"], wire["req_id"]);
+        assert_eq!(response["op"], wire["op"]);
+        assert_eq!(response["success"], true);
+        assert_eq!(
+            serde_json::to_value(raw.session_id)?,
+            boundary["session_id"]
+        );
+        assert_eq!(
+            serde_json::to_value(raw.received_at)?,
+            boundary["received_at"]
+        );
+    }
     let replay = replay_research(journal_path)?;
+    assert_eq!(replay.transport_commands_sent, Some(3));
+    assert_eq!(replay.transport_commands_acknowledged, Some(3));
+    assert!(replay.raw_events_verified.is_none());
     assert_eq!(
         serde_json::to_value(&replay.observations)?,
         serde_json::to_value([observation])?
@@ -281,6 +348,14 @@ async fn rejected_ack_never_produces_a_candidate_or_a_closed_control_journal()
         .await?;
     assert!(timeout(Duration::from_secs(3), task).await??.is_err());
     assert!(rx.try_recv().is_err());
+    let failed_journal = std::fs::read_to_string(&path)?;
+    assert!(
+        failed_journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| row["data"]["input"]["kind"] == "transport_command"
+                && row["data"]["input"]["sent"] == true)
+    );
     assert!(replay_research(path).is_err());
     let segments = std::fs::read_dir(dir.path())?
         .filter_map(Result::ok)
@@ -878,5 +953,57 @@ async fn runtime_without_initial_snapshot_expires() -> Result<(), Box<dyn std::e
     assert!(timeout(Duration::from_secs(12), task).await??.is_err());
     assert!(rx.try_recv().is_err());
     assert!(replay_research(path).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wire_command_without_ack_is_recorded_but_not_applied()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let config = RecorderConfig::new(
+        Venue::Bybit,
+        format!("ws://{}", tcp.local_addr()?),
+        dir.path().into(),
+        shutdown,
+    );
+    let path = dir.path().join("pending.ndjson");
+    let journal = JournalWriter::create(&path, vec![], 1_000_000, Instant::now())?;
+    let (tx, snapshots) = mpsc::channel(8);
+    let (notices, mut rx) = mpsc::channel(8);
+    let task = tokio::spawn(run_bybit_application(
+        config,
+        runtime_catalog(),
+        snapshots,
+        journal,
+        notices,
+    ));
+    let mut socket = accept_async(timeout(Duration::from_secs(3), tcp.accept()).await??.0).await?;
+    tx.send(vec![declaration(None, "one", 0, true)]).await?;
+    let wire: Value = serde_json::from_str(
+        timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .unwrap()?
+            .to_text()?,
+    )?;
+    assert_eq!(wire["op"], "subscribe");
+    // Успешная отправка уже произошла, но удалённая сторона не подтверждает подписку.
+    // Держим соединение до штатного ACK timeout.
+    let closed = timeout(Duration::from_secs(8), rx.recv()).await?.unwrap();
+    assert!(matches!(
+        closed,
+        ApplicationNotice::Closed {
+            reason: "subscription_timeout",
+            ..
+        }
+    ));
+    task.await??;
+    let replay = replay_research(path)?;
+    assert_eq!(replay.transport_commands_sent, Some(1));
+    assert_eq!(replay.transport_commands_acknowledged, Some(0));
+    assert!(replay.observations.is_empty());
+    assert!(replay.transitions.is_empty());
+    drop(shutdown_tx);
     Ok(())
 }

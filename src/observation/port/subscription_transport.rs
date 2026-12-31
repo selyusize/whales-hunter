@@ -10,6 +10,7 @@ pub enum TransportNotice {
     Connected {
         session: Uuid,
     },
+    Command(crate::observation::entity::journal_input::journal_input::TransportCommand),
     Acknowledged {
         request: Request,
         accepted: bool,

@@ -14,6 +14,17 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapturedInput {
+    TransportCommand {
+        key: InstrumentKey,
+        session_id: Uuid,
+        request_id: Uuid,
+        subscribe: bool,
+        sent: bool,
+        after_frame: u64,
+        captured_at: time::OffsetDateTime,
+        offset_ns: u64,
+        payload: String,
+    },
     SubscriptionBoundary {
         key: InstrumentKey,
         session_id: Uuid,
@@ -83,7 +94,41 @@ pub enum CapturedInput {
     },
 }
 
+#[derive(Debug)]
+pub struct TransportCommand {
+    pub key: InstrumentKey,
+    pub session_id: Uuid,
+    pub request_id: Uuid,
+    pub subscribe: bool,
+    pub sent: bool,
+    pub after_frame: u64,
+    pub captured_at: time::OffsetDateTime,
+    pub at: Instant,
+    pub payload: String,
+}
+
 impl CapturedInput {
+    pub fn transport(command: TransportCommand, origin: Instant) -> Result<Self, Error> {
+        Ok(Self::TransportCommand {
+            key: command.key,
+            session_id: command.session_id,
+            request_id: command.request_id,
+            subscribe: command.subscribe,
+            sent: command.sent,
+            after_frame: command.after_frame,
+            captured_at: command.captured_at,
+            offset_ns: u64::try_from(
+                command
+                    .at
+                    .checked_duration_since(origin)
+                    .ok_or(Error::Integrity)?
+                    .as_nanos(),
+            )
+            .map_err(|_| Error::Integrity)?,
+            payload: command.payload,
+        })
+    }
+
     pub fn capture(input: &FeedInput, origin: Instant) -> Result<Self, Error> {
         let offset = |at: Instant| -> Result<u64, Error> {
             u64::try_from(
@@ -206,7 +251,10 @@ impl CapturedInput {
             Self::Event { event } | Self::TimedEvent { event, .. } => {
                 (event.venue, event.session_id)
             }
-            Self::SubscriptionBoundary {
+            Self::TransportCommand {
+                key, session_id, ..
+            }
+            | Self::SubscriptionBoundary {
                 key, session_id, ..
             }
             | Self::ActivateProfile {
@@ -248,6 +296,7 @@ impl CapturedInput {
                 .ok_or(Error::Integrity)
         };
         Ok(match self {
+            Self::TransportCommand { .. } => return Err(Error::Integrity),
             Self::SubscriptionBoundary {
                 key,
                 session_id,

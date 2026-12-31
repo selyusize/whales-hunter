@@ -305,6 +305,10 @@ pub(crate) async fn run(
                             }
                             command=Some(Input::Connected(id));
                         }
+                        TransportNotice::Command(capture)=>{
+                            if session!=Some(capture.session_id) { return Err(Error::Integrity); }
+                            journal.lock().map_err(|_|Error::Integrity)?.append_transport(capture)?;
+                        }
                         TransportNotice::Acknowledged { request,accepted,frame_sequence,received_at,at }=>{
                             if session!=Some(request.session) || !accepted {
                                 return Err(Error::Integrity);
